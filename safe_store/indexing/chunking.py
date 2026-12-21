@@ -289,16 +289,23 @@ def generate_chunks(
     **kwargs
 ) -> List[Chunk]:
     """
-    Generates text chunks using one of 8 specialized RAG chunking strategies:
+    Generates text chunks using one of 8 specialized RAG chunking strategies.
 
-    1. 'character': Slices text by character count with sliding window overlap.
-    2. 'token': Slices by token count, preserving exact line breaks and offsets.
-    3. 'paragraph': Groups natural double-newline paragraphs up to chunk_size.
-    4. 'recursive': Hierarchically splits text on paragraphs -> headers -> code -> sentences -> words.
-    5. 'structure' / 'markdown': Parses Markdown headers (# H1, ## H2), keeping tables/code intact with breadcrumbs.
-    6. 'semantic': Embeds sentences and cuts at topical shift points (valleys in cosine similarity).
-    7. 'contextual': Enriches each chunk with full-document situating context (Anthropic pattern).
-    8. 'late': Segments boundaries for late chunking (embed-first, mean-pool token representations later).
+    **Unit of ``chunk_size`` / ``chunk_overlap``:** for every strategy EXCEPT
+    ``'character'``, these values are measured in **TOKENS** — ``_get_length``
+    uses ``len(tokenizer.encode(text))`` whenever a tokenizer resolves, and
+    SafeStore always resolves one (vectorizer-native -> ``custom_tokenizer`` ->
+    tiktoken ``cl100k_base``). Only the ``'character'`` strategy measures in
+    raw characters.
+
+    1. 'character': Slices text by **character** count with sliding window overlap.
+    2. 'token': Slices by **token** count, preserving exact line breaks and offsets.
+    3. 'paragraph': Groups natural double-newline paragraphs up to ``chunk_size`` **tokens**.
+    4. 'recursive': Hierarchically splits text on paragraphs -> headers -> code -> sentences -> words (**tokens**).
+    5. 'structure' / 'markdown': Parses Markdown headers (# H1, ## H2), keeping tables/code intact with breadcrumbs (**tokens**); small sections are merged up to ``chunk_size``.
+    6. 'semantic': Embeds sentences and cuts at topical shift points (valleys in cosine similarity) (**tokens**).
+    7. 'contextual': Enriches each chunk with full-document situating context (Anthropic pattern) (**tokens**).
+    8. 'late': Segments boundaries for late chunking (embed-first, mean-pool token representations later) (**tokens**).
     """
     if not text or not text.strip():
         return []
@@ -371,6 +378,13 @@ def generate_chunks(
 
 
 def _get_length(text: str, tokenizer: Optional[Any]) -> int:
+    """Returns the length of ``text`` in TOKENS when a tokenizer resolves, or in
+    raw CHARACTERS when none is available.
+
+    SafeStore always resolves a tokenizer (vectorizer-native -> custom_tokenizer
+    -> tiktoken cl100k_base), so `chunk_size` / `chunk_overlap` are in **tokens**
+    for every chunking strategy except 'character'.
+    """
     if tokenizer:
         return len(tokenizer.encode(text))
     return len(text)
@@ -736,16 +750,74 @@ def _chunk_structure_aware(
 
     flush_section()
 
+    # -------------------------------------------------------------------------
+    # Merge small sections up toward `chunk_size` (mirrors _chunk_recursive's
+    # block-merge loop). Previously each small section was emitted alone, so
+    # heading-heavy documents (transcripts, manuals) produced hundreds of
+    # fragments far below chunk_size. Now consecutive small sections are
+    # accumulated and merged while the combined size (each carrying its
+    # breadcrumb prefix) fits; overlap is honored by carrying trailing blocks.
+    # Oversized sections still go through _chunk_recursive unchanged.
+    # -------------------------------------------------------------------------
     chunks: List[Chunk] = []
+    pending_blocks: List[str] = []
+    pending_len = 0
+
+    def _block_len(block: str) -> int:
+        return _get_length(block, tokenizer)
+
+    def _emit_pending_with_overlap() -> None:
+        nonlocal pending_blocks, pending_len
+        if not pending_blocks:
+            return
+        chunk_txt = "\n\n".join(pending_blocks)
+        chunks.append((chunk_txt, chunk_txt))
+
+        # Carry trailing blocks over as overlap (up to chunk_overlap tokens).
+        overlap_blocks: List[str] = []
+        overlap_len = 0
+        for prev_b in reversed(pending_blocks):
+            prev_len = _block_len(prev_b)
+            if overlap_len + prev_len <= chunk_overlap:
+                overlap_blocks.insert(0, prev_b)
+                overlap_len += prev_len
+            else:
+                break
+        pending_blocks = overlap_blocks
+        pending_len = overlap_len
+
+    def _flush_pending() -> None:
+        """Emit accumulated small sections WITHOUT carrying overlap forward —
+        used before an oversized section so small-section merging never spans
+        across the recursive split boundary."""
+        nonlocal pending_blocks, pending_len
+        if pending_blocks:
+            chunk_txt = "\n\n".join(pending_blocks)
+            chunks.append((chunk_txt, chunk_txt))
+        pending_blocks = []
+        pending_len = 0
+
     for breadcrumb, content in sections:
         header_prefix = f"[{breadcrumb}]\n\n" if breadcrumb else ""
         total_len = _get_length(header_prefix + content, tokenizer)
 
         if total_len <= chunk_size:
-            chunk_txt = f"{header_prefix}{content}"
-            chunks.append((chunk_txt, chunk_txt))
+            block = f"{header_prefix}{content}"
+            block_len = _block_len(block)
+            join_cost = 2 if pending_blocks else 0  # "\n\n" separator
+            if pending_blocks and pending_len + join_cost + block_len > chunk_size:
+                _emit_pending_with_overlap()
+                # If the carried overlap blocks would still overflow with this
+                # block, drop the overlap so this block fits in a fresh chunk.
+                if pending_blocks and pending_len + join_cost + block_len > chunk_size:
+                    _flush_pending()
+            pending_blocks.append(block)
+            pending_len += block_len + (2 if len(pending_blocks) > 1 else 0)
         else:
-            # Recursively split oversized section, preserving breadcrumbs on all sub-chunks
+            # Oversized section: flush any pending small-section accumulation
+            # first (so merging doesn't span the boundary), then recursively
+            # split this section preserving breadcrumbs on all sub-chunks.
+            _flush_pending()
             sub_chunks = _chunk_recursive(
                 content,
                 chunk_size=max(50, chunk_size - _get_length(header_prefix, tokenizer)),
@@ -757,6 +829,9 @@ def _chunk_structure_aware(
                 chunk_v = f"{header_prefix}{sub_v}"
                 chunk_s = f"{header_prefix}{sub_s}"
                 chunks.append((chunk_v, chunk_s))
+
+    # Emit any remaining accumulated sections.
+    _flush_pending()
 
     return chunks
 

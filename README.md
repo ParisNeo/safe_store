@@ -873,7 +873,7 @@ SafeStore.rechunk_and_vectorize(
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `new_chunk_size` | `int` | store's `chunk_size` (2048 for new stores) | Target chunk size (tokens/characters, strategy-dependent). |
+| `new_chunk_size` | `int` | store's `chunk_size` (2048 for new stores) | Target chunk size in **tokens** (raw **characters** only for the `character` strategy). |
 | `new_chunk_overlap` | `int` | store's `chunk_overlap` | Overlap between adjacent chunks. Must be strictly `< new_chunk_size`. |
 | `new_chunking_strategy` | `str` | store's `chunking_strategy` | One of `character`, `token`, `paragraph`, `semantic`, `recursive`, `structure`, `markdown`, `contextual`, `late`. |
 | `new_vectorizer_name` | `str` | store's current vectorizer | Vectorizer family (`sentense_transformer`, `openai`, `ollama`, `cohere`, `grepper`, `lollms`, …). |

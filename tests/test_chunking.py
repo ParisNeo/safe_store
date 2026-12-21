@@ -56,6 +56,69 @@ def test_structure_aware_markdown_chunking():
     assert has_sub_breadcrumb
 
 
+class _WordTokenizer:
+    """Deterministic word-count tokenizer (1 word == 1 token) for packing tests."""
+    def encode(self, text):
+        return text.split()
+
+
+def _make_heading_heavy_markdown(num_sections: int = 50) -> str:
+    """Builds a Markdown doc with `num_sections` small `##` sections (~14 words each)."""
+    return "\n\n".join(
+        f"## Section {i}\nThis section number {i} contains a short body text here."
+        for i in range(num_sections)
+    )
+
+
+def test_structure_aware_packs_small_sections_up_to_chunk_size():
+    """Regression: small heading sections must be MERGED up toward chunk_size,
+    not emitted one-per-section (which produced hundreds of tiny fragments on
+    heading-heavy transcripts/manuals)."""
+    import math
+
+    chunk_size = 200
+    md = _make_heading_heavy_markdown(50)
+    tok = _WordTokenizer()
+    chunks = generate_chunks(
+        md, strategy="structure", chunk_size=chunk_size, chunk_overlap=20, tokenizer=tok
+    )
+
+    lengths = sorted(len(v.split()) for v, _ in chunks)
+    total_tokens = len(md.split())
+
+    # 1. Sections must pack near chunk_size: median >= 60% of chunk_size.
+    median = lengths[len(lengths) // 2]
+    assert median >= 0.60 * chunk_size, (
+        f"Median chunk too small ({median} tokens) — small sections were not merged"
+    )
+
+    # 2. Chunk count must be close to the theoretical minimum.
+    assert len(chunks) <= math.ceil(total_tokens / chunk_size) + 2, (
+        f"Too many chunks ({len(chunks)}) for {total_tokens} tokens @ {chunk_size}"
+    )
+
+    # 3. Breadcrumbs preserved on every chunk.
+    assert all(v.startswith("[Section") for v, _ in chunks)
+    assert all(s.startswith("[Section") for _, s in chunks)
+
+    # 4. No chunk should grossly exceed the configured size.
+    assert max(lengths) <= chunk_size + 10
+
+
+def test_structure_aware_oversized_section_is_recursively_split():
+    """A single huge section must still be recursively split (and every sub-chunk
+    keeps the breadcrumb), even after the small-section merge pass was added."""
+    chunk_size = 200
+    tok = _WordTokenizer()
+    huge_section = "## Big\n" + " ".join(f"word{i}" for i in range(1500))
+    chunks = generate_chunks(
+        huge_section, strategy="structure", chunk_size=chunk_size, chunk_overlap=10, tokenizer=tok
+    )
+    assert len(chunks) > 1, "Oversized section should be recursively split"
+    assert max(len(v.split()) for v, _ in chunks) <= chunk_size + 10
+    assert all(v.startswith("[Big]") for v, _ in chunks)
+
+
 def test_semantic_chunking_with_similarity_valleys():
     text = (
         "The quick brown fox jumps over the lazy dog. "

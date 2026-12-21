@@ -193,6 +193,12 @@ class SafeStore:
         self.metadata = merged_config.get('metadata', metadata)
         self.lock_timeout = lock_timeout
 
+        # Remember which config keys the caller explicitly passed to __init__, so
+        # `_load_or_initialize_store_properties` can refresh the persisted
+        # `store_config` metadata (otherwise it stays frozen at first-creation
+        # values even after a caller opens the store with a new chunk_size, etc.).
+        self._explicit_config_overrides: Dict[str, Any] = dict(explicit_kwargs)
+
         self._is_in_memory: bool = False
         self._is_temp_file_db: bool = False
         self._temp_db_actual_path: Optional[str] = None
@@ -678,19 +684,29 @@ class SafeStore:
                 self.metadata = json.loads(meta_json) if meta_json else None
 
             existing_config = db.get_store_metadata(self.conn, "store_config")
+            current_config = {
+                'vectorizer_name': self.vectorizer_name,
+                'vectorizer_config': self.vectorizer_config,
+                'chunk_size': self.chunk_size,
+                'chunk_overlap': self.chunk_overlap,
+                'chunking_strategy': self.chunking_strategy,
+                'expand_before': self.expand_before,
+                'expand_after': self.expand_after,
+                'text_cleaner': self.text_cleaner_name,
+                'chunking_kwargs': self.chunking_kwargs,
+            }
             if existing_config is None:
-                store_config = {
-                    'vectorizer_name': self.vectorizer_name,
-                    'vectorizer_config': self.vectorizer_config,
-                    'chunk_size': self.chunk_size,
-                    'chunk_overlap': self.chunk_overlap,
-                    'chunking_strategy': self.chunking_strategy,
-                    'expand_before': self.expand_before,
-                    'expand_after': self.expand_after,
-                    'text_cleaner': self.text_cleaner_name,
-                    'chunking_kwargs': self.chunking_kwargs,
-                }
-                db.set_store_metadata(self.conn, "store_config", json.dumps(store_config))
+                db.set_store_metadata(self.conn, "store_config", json.dumps(current_config))
+            elif getattr(self, "_explicit_config_overrides", None):
+                # Caller opened an existing store with explicit kwargs (e.g. a new
+                # chunk_size): refresh the persisted store_config so inspection
+                # reflects the effective configuration instead of stale values.
+                try:
+                    stored = json.loads(existing_config) if existing_config else {}
+                except (json.JSONDecodeError, TypeError):
+                    stored = {}
+                stored.update(current_config)
+                db.set_store_metadata(self.conn, "store_config", json.dumps(stored))
 
             self.conn.commit()
         except Exception as e:
@@ -1023,7 +1039,7 @@ Dtype         : {info['vectorizer'].get('dtype', 'N/A')}
 
 [bold yellow]── Chunking & Processing ──[/bold yellow]
 Strategy      : {info['chunking_configuration']['strategy']}
-Chunk Size    : {info['chunking_configuration']['chunk_size']} tokens/chars (Overlap: {info['chunking_configuration']['chunk_overlap']})
+Chunk Size    : {info['chunking_configuration']['chunk_size']} tokens (chars for 'character' strategy) (Overlap: {info['chunking_configuration']['chunk_overlap']})
 Text Cleaner  : {info['chunking_configuration']['text_cleaner']}
 
 [bold yellow]── Documents ({info['documents']['total_documents']} docs, {info['documents']['total_chunks']} chunks) ──[/bold yellow]""" + "".join(
