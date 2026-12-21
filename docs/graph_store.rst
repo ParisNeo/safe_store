@@ -26,29 +26,63 @@ Initialization
        ontology=my_tbox_ontology              # Optional strict TBox schema or dict
    )
 
-Fast Graph Extraction Across Large Context Windows
---------------------------------------------------
+Adaptive Document-Level Extraction Across Large Context Windows
+----------------------------------------------------------------
 
-Modern LLMs have context windows of 32k to 128k+ tokens. Rather than making slow sequential calls for every single small chunk, ``GraphStore`` provides three extraction modes:
+Modern LLMs have context windows of 32k to 128k+ tokens. Rather than making slow sequential calls for every single small chunk, ``GraphStore`` processes each document **document-by-document** and adapts automatically to its size:
 
 .. code-block:: python
 
-   # 1. Mode 'document' (Default & Recommended - 1 LLM call per document)
-   # Up to 20x faster than chunk-by-chunk extraction and captures cross-chunk relationships.
+   # Mode 'auto' (Default & Recommended): per-document adaptive.
+   # - Small document (<= 60% of the context budget): one LLM pass.
+   # - Large document: split into token-bounded batches; each batch is extracted
+   #   with the ontology PLUS the previously extracted triplets as rolling
+   #   reference context until the whole file is processed; results are fused
+   #   into the graph with entity resolution and LLM disambiguation
+   #   (e.g. "Apple" the fruit vs "Apple" the company).
    stats = graph_store.build_graph_for_all_documents(
-       mode='document',
+       mode='auto',
        guidance="Focus on software microservices, APIs, and team owners."
    )
    print(f"Extracted {stats['nodes_created']} nodes and {stats['relationships_created']} relationships.")
 
-   # 2. Mode 'batch_chunks' (Balanced - groups N chunks per LLM call)
+   # Force a single pass over the whole document (best for short/medium docs):
+   stats = graph_store.build_graph_for_all_documents(mode='document')
+
+   # Legacy: fixed chunk-count batching (groups N chunks per LLM call):
    stats = graph_store.build_graph_for_all_documents(
        mode='batch_chunks',
        chunks_per_batch=10
    )
 
-   # 3. Mode 'chunk' (Granular - processes each chunk in isolation)
+   # Legacy: granular, one chunk per LLM call:
    stats = graph_store.build_graph_for_all_documents(mode='chunk')
+
+The context budget is auto-detected from ``lollms_client.get_ctx_size()``; you can
+override it explicitly with ``GraphStore(..., max_context_tokens=N)``.
+
+Rich Progress Callbacks
+~~~~~~~~~~~~~~~~~~~~~~~
+
+``progress_callback`` is invoked as ``(fraction, message)``. When the callback
+accepts a third argument (or a ``details`` keyword), it also receives a
+machine-readable ``details`` dict:
+
+.. code-block:: python
+
+   def on_progress(fraction, message, details=None):
+       if details:
+           print(f"[{fraction*100:5.1f}%] ({details['phase']}) {message}")
+           # details keys: phase, doc_id, doc_name, doc_index, total_docs,
+           #   batch_index, total_batches, batch_token_limit, batch_tokens,
+           #   nodes_created, relationships_created, overall_nodes_created,
+           #   overall_relationships_created, chunks_processed, chunks_total,
+           #   elapsed_seconds, completed, stopped
+
+   graph_store.build_graph_for_all_documents(progress_callback=on_progress)
+
+``phase`` is one of ``document_single_pass``, ``rolling_batch``, ``batch_chunks``,
+``chunk``, ``document_completed``, ``finished``, ``paused``, or ``all_completed``.
 
 Graph Diagnostics
 -----------------

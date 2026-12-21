@@ -561,30 +561,56 @@ with store:
 
 ## 8. Knowledge Graph & W3C SPARQL 1.1 Engine
 
-### 8.1. Automatic Graph Extraction (High-Context Fast Modes)
-Modern LLMs have context windows of 32k to 128k+ tokens. Rather than making dozens of slow, sequential calls chunk-by-chunk, `GraphStore` supports three high-speed extraction modes:
+### 8.1. Automatic Graph Extraction (Document-Level Adaptive Modes)
+Modern LLMs have context windows of 32k to 128k+ tokens. Rather than making dozens of slow, sequential calls chunk-by-chunk, `GraphStore` operates **document-by-document**, adapting automatically to the document size and the model's context window:
+
+- **`auto` (default)** — For each document, `GraphStore` estimates its token count against the model's usable context budget (60% of `lollms_client.get_ctx_size()`, or an explicit `GraphStore(max_context_tokens=N)` override):
+  - If the document fits in the budget, it is extracted in **one LLM pass** (fast, and captures cross-section relationships).
+  - If the document is larger, it is **split into token-bounded batches**. Each batch is extracted with the **ontology + the triplets already extracted from earlier batches** as a *rolling reference*, and processing continues until the whole file has been consumed.
+  - All batches are then **fused into the graph** with entity resolution: identical entities are merged (tracking `other_identifiers`), while **distinct entities that share a surface name are kept apart** via LLM disambiguation (e.g. *Apple the fruit* vs *Apple the company*).
 
 ```python
-# Mode A: 'document' (Default & Fastest - 1 LLM call per document)
-# Executes up to 20x faster and captures relationships spanning across multiple sections.
+# Mode 'auto' (Default & Recommended) — chooses single-pass vs. rolling batches per document.
 stats = graph.build_graph_for_all_documents(
-    mode='document',
+    mode='auto',
     guidance="Focus on software microservices, APIs, and team owners."
 )
 
-# Mode B: 'batch_chunks' (Balanced - groups N chunks per call)
+# Force single pass over the whole document (best for short/medium docs).
+stats = graph.build_graph_for_all_documents(mode='document')
+
+# Legacy: fixed chunk-count batching (groups N chunks per call).
 stats = graph.build_graph_for_all_documents(
     mode='batch_chunks',
-    chunks_per_batch=10 # Slices of 10 chunks per LLM call
+    chunks_per_batch=10
 )
 
-# Mode C: 'chunk' (Granular - processes each chunk in isolation)
+# Legacy: granular, one chunk per LLM call.
 stats = graph.build_graph_for_all_documents(mode='chunk')
 ```
 
 - **With Ontology**: Constrains extraction strictly to defined TBox classes and properties.
 - **Without Ontology**: Dynamically extracts rich open-ended concepts, entities, attributes, and relationships.
 - **Evidence Provenance**: All nodes extracted in full document or batched modes are automatically linked to their respective chunk IDs in SQLite for grounded verification.
+
+#### Rich Progress Callbacks
+`progress_callback` is called as `(fraction, message)`. If the callback accepts a third argument (or a `details` keyword), it also receives a machine-readable `details` dict describing the current phase, document, batch, and running counts:
+
+```python
+def on_progress(fraction, message, details=None):
+    if details:
+        print(f"[{fraction*100:5.1f}%] ({details['phase']}) {message}")
+        # details keys include:
+        #   phase, doc_id, doc_name, doc_index, total_docs,
+        #   batch_index, total_batches, batch_token_limit, batch_tokens,
+        #   nodes_created, relationships_created, overall_nodes_created,
+        #   overall_relationships_created, chunks_processed, chunks_total,
+        #   elapsed_seconds, completed, stopped
+
+graph.build_graph_for_all_documents(progress_callback=on_progress)
+```
+
+`phase` is one of `document_single_pass`, `rolling_batch`, `batch_chunks`, `chunk`, `document_completed`, `finished`, `paused`, or `all_completed`.
 
 ### 8.2. W3C SPARQL 1.1 Query Engine & AI SPARQL Generator
 Execute standard `SELECT`, `ASK`, `CONSTRUCT`, and `DESCRIBE` queries across your knowledge graph:

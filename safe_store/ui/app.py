@@ -1348,15 +1348,16 @@ async def render_studio_page(
                         # Fast Graph Builder Configuration Modal
                         with ui.dialog() as build_graph_dialog, ui.card().classes('bg-slate-800 text-slate-100 p-6 w-[38rem] border border-slate-700 space-y-4'):
                             ui.label('Fast Knowledge Graph Builder').classes('text-xl font-bold text-teal-400')
-                            ui.label('Leverage modern high-context LLMs to extract entire documents in 1 single pass.').classes('text-xs text-slate-400')
+                            ui.label('Document-level extraction that adapts to the LLM context window: 1 pass for small docs, rolling batches (ontology + prior triplets) for large ones.').classes('text-xs text-slate-400')
 
                             mode_select = ui.select(
                                 options={
-                                    'document': 'Entire Document (Fastest - 1 call per doc, captures cross-chunk context)',
+                                    'auto': 'Adaptive (Recommended) — 1 pass if doc fits context, else rolling batches',
+                                    'document': 'Entire Document (1 call per doc, captures cross-chunk context)',
                                     'batch_chunks': 'Grouped Chunks (Batched - e.g. 5 chunks per LLM call)',
                                     'chunk': 'Individual Chunks (Granular - 1 call per chunk)'
                                 },
-                                value='document',
+                                value='auto',
                                 label='Extraction Mode'
                             ).classes('w-full').props('dark standout')
 
@@ -1405,12 +1406,35 @@ async def render_studio_page(
                                 stop_btn.props(remove='disabled')
                                 close_btn.props('disabled')
 
-                                def _ui_progress(fraction, message):
+                                def _ui_progress(fraction, message, details=None):
                                     with client:
                                         clamped_f = max(0.0, min(1.0, float(fraction)))
                                         build_progress_bar.value = clamped_f
                                         build_percent_label.text = f"{clamped_f * 100.0:.1f}%"
-                                        build_status_label.text = message
+                                        # Compose a compact, informative status line
+                                        # from the structured details when available.
+                                        detail_bits = []
+                                        if isinstance(details, dict):
+                                            phase = details.get("phase")
+                                            if phase:
+                                                detail_bits.append(str(phase))
+                                            if details.get("total_docs"):
+                                                di = details.get("doc_index")
+                                                detail_bits.append(
+                                                    f"doc {di}/{details['total_docs']}" if di else f"{details['total_docs']} docs"
+                                                )
+                                            if details.get("total_batches") and details.get("batch_index"):
+                                                detail_bits.append(
+                                                    f"batch {details['batch_index']}/{details['total_batches']}"
+                                                )
+                                            n_created = details.get("overall_nodes_created", details.get("nodes_created"))
+                                            r_created = details.get("overall_relationships_created", details.get("relationships_created"))
+                                            if n_created is not None or r_created is not None:
+                                                detail_bits.append(f"+{n_created or 0} nodes/+{r_created or 0} edges")
+                                            if details.get("elapsed_seconds") is not None:
+                                                detail_bits.append(f"{details['elapsed_seconds']:.1f}s")
+                                        prefix = " · ".join(detail_bits)
+                                        build_status_label.text = f"[{prefix}] {message}" if prefix else message
 
                                 try:
                                     action_name = "Resuming" if should_resume else "Starting fresh"

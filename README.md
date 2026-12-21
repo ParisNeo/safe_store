@@ -421,9 +421,13 @@ with store:
 
 ---
 
-### 1.3 Unstructured File Ingestion & Dynamic Knowledge Graph Construction
+### 1.3 Unstructured File Ingestion & Adaptive Document-Level Knowledge Graph Construction
 
-`safe_store` allows you to extract rich knowledge graphs directly from unstructured files (Markdown, PDF, DOCX, Text) with live per-chunk extraction reporting:
+`safe_store` extracts rich knowledge graphs directly from unstructured files (Markdown, PDF, DOCX, Text) **document-by-document** (not chunk-by-chunk), automatically adapting to the LLM's context window:
+
+- **Small documents** (text ≤ 60% of the model's usable context window) are extracted in a **single LLM pass** — up to ~20× faster and able to capture relationships that span the whole document.
+- **Large documents** are split into **token-bounded batches**. Each batch is extracted with the **ontology PLUS every triplet already extracted from earlier batches** as rolling reference context, so entities and relationships stay coherent across the entire file. Batches continue until the file is fully processed.
+- **Intelligent fusion**: All extracted triplets are then merged into the graph with entity resolution — identical entities are fused (surfaced with `other_identifiers`), while **ambiguously-named but distinct entities are kept separate** via LLM disambiguation (e.g. *Apple the fruit* vs *Apple the company*).
 
 ```python
 from safe_store import SafeStore, GraphStore
@@ -439,14 +443,51 @@ with store:
     # When no ontology is supplied, it operates in dynamic extraction mode (concepts, tools, entities, relations)
     graph = GraphStore(store=store, llm_executor_callback=my_llm_callback)
 
-    # 3. Build graph across all documents with real-time progress & node/edge reporting
-    stats = graph.build_graph_for_all_documents()
+    # 3. Build graph across all documents — mode='auto' (default) picks
+    #    single-pass vs. rolling-batch per document based on its token size.
+    stats = graph.build_graph_for_all_documents(
+        guidance="Focus on services, APIs, and the teams that own them.",
+        progress_callback=lambda fraction, message, details=None: print(
+            f"[{fraction*100:5.1f}%] {message}"
+            + (f"  | phase={details.get('phase')} nodes={details.get('overall_nodes_created')}"
+               if details else "")
+        ),
+    )
     print(f"Graph build finished: {stats['nodes_created']} nodes, {stats['relationships_created']} relationships.")
 
     # 4. Inspect graph statistics
     graph_info = graph.get_graph_info()
     print(f"Nodes by Label: {graph_info['nodes_by_label']}")
     print(f"Edges by Type:  {graph_info['relationships_by_type']}")
+```
+
+**Extraction modes** (`build_graph_for_all_documents(mode=...)` / `build_graph_for_document(mode=...)`):
+
+| Mode | Behavior |
+|:---|:---|
+| **`auto`** *(default)* | Per-document adaptive: single pass if the document fits in 60% of the context budget, otherwise rolling batches with prior-triplet context until the file is done. |
+| **`document`** | Force one LLM pass over the whole document (best for short/medium docs). |
+| **`batch_chunks`** | Legacy fixed chunk-count batching (`chunks_per_batch=N`). |
+| **`chunk`** | Legacy one-LLM-call-per-chunk (finest granularity). |
+
+The context budget is auto-detected from `lollms_client.get_ctx_size()`; override it explicitly with `GraphStore(..., max_context_tokens=N)`.
+
+**Rich progress callbacks**: `progress_callback` is invoked as `(fraction, message)` for backward compatibility, **and** receives a third `details` dict when it accepts one. The `details` payload carries machine-readable state:
+
+```python
+details = {
+    "phase": "rolling_batch",          # or "document_single_pass", "batch_chunks", "chunk",
+                                       #    "document_completed", "finished", "paused", "all_completed"
+    "doc_id": 3, "doc_name": "incident_report.pdf",
+    "doc_index": 2, "total_docs": 5,
+    "batch_index": 4, "total_batches": 11,
+    "batch_token_limit": 4096, "batch_tokens": 3890,
+    "nodes_created": 42, "relationships_created": 18,       # running totals for this document
+    "overall_nodes_created": 210, "overall_relationships_created": 95,  # running totals across all docs
+    "chunks_processed": 3, "chunks_total": 12,
+    "elapsed_seconds": 12.4,
+    "completed": False, "stopped": False,
+}
 ```
 
 ---

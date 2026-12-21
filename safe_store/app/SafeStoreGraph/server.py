@@ -73,11 +73,25 @@ def create_task(name: str, project_name: str) -> str:
     TASK_MANAGER[task_id] = {"id": task_id, "name": name, "status": "pending", "project": project_name, "progress": 0, "logs": [f"Task '{name}' created."], "start_time": time.time()}
     return task_id
 
-def update_task_progress(task_id: str, progress: float, log_message: str):
+def update_task_progress(task_id: str, progress: float, log_message: str, details: dict | None = None):
+    """Enrich the task record with human-readable progress plus the machine-readable
+    `details` dict forwarded by GraphStore's enriched progress callback (phase,
+    current doc / batch, running node & relationship counts, elapsed time...)."""
     if task_id in TASK_MANAGER:
         TASK_MANAGER[task_id]["progress"] = round(progress, 2)
         TASK_MANAGER[task_id]["logs"].append(log_message)
         TASK_MANAGER[task_id]["status"] = "running"
+        if details:
+            # Keep the latest structured details available for polling clients.
+            TASK_MANAGER[task_id]["details"] = details
+            # Surface the key structured fields at the top level for easy access.
+            for key in ("phase", "doc_name", "doc_index", "total_docs",
+                        "batch_index", "total_batches", "nodes_created",
+                        "relationships_created", "overall_nodes_created",
+                        "overall_relationships_created", "overall_chunks_processed",
+                        "elapsed_seconds", "completed", "stopped"):
+                if key in details:
+                    TASK_MANAGER[task_id][key] = details[key]
 
 
 def finish_task(task_id: str, status: str, final_message: str):
@@ -89,8 +103,10 @@ def _build_graph_worker(project_name: str, task_id: str):
     try:
         graph_store = get_graph_store(project_name)
         with graph_store.store:
-            def progress_callback(progress, message): update_task_progress(task_id, progress * 100, message)
-            update_task_progress(task_id, 5, "Starting graph build process...")
+            def progress_callback(progress, message, details=None):
+                update_task_progress(task_id, progress * 100, message, details)
+            update_task_progress(task_id, 5, "Starting graph build process...",
+                                 {"phase": "starting"})
             graph_store.build_graph_for_all_documents(progress_callback=progress_callback)
             finish_task(task_id, "complete", "Graph building finished successfully.")
     except Exception as e:
@@ -101,17 +117,20 @@ def _rebuild_graph_worker(project_name: str, task_id: str):
     try:
         graph_store = get_graph_store(project_name)
         with graph_store.store:
-            def progress_callback(progress, message):
+            def progress_callback(progress, message, details=None):
                 scaled_progress = 10 + (progress * 90)
-                update_task_progress(task_id, scaled_progress, message)
+                update_task_progress(task_id, scaled_progress, message, details)
 
-            update_task_progress(task_id, 0, "Clearing existing graph...")
+            update_task_progress(task_id, 0, "Clearing existing graph...",
+                                 {"phase": "clearing"})
             graph_store.clear_graph()
             
-            update_task_progress(task_id, 5, "Re-initializing graph schema...")
+            update_task_progress(task_id, 5, "Re-initializing graph schema...",
+                                 {"phase": "reinitializing"})
             graph_store._initialize_graph_features()
 
-            update_task_progress(task_id, 10, "Graph cleared. Starting rebuild process...")
+            update_task_progress(task_id, 10, "Graph cleared. Starting rebuild process...",
+                                 {"phase": "rebuilding"})
             graph_store.build_graph_for_all_documents(progress_callback=progress_callback)
             finish_task(task_id, "complete", "Graph rebuild finished successfully.")
     except Exception as e:

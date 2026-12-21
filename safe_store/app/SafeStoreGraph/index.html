@@ -753,8 +753,8 @@
             },
 
             async uploadDocument() { const input = document.getElementById('doc-upload'); if (!input.files.length) return; const formData = new FormData(); formData.append('file', input.files[0]); const res = await fetch(`${API_URL}/projects/${this.state.currentProject}/documents`, { method: 'POST', body: formData }); const data = await res.json(); res.ok ? this.showNotification(`Indexing started for ${input.files[0].name}.`, 'success') : this.showNotification(`Error: ${data.detail}`, 'error'); input.value = ''; },
-            async buildGraph() { this.showNotification("Starting graph build task. Check Task Manager.", 'info'); await fetch(`${API_URL}/projects/${this.state.currentProject}/build-graph`, { method: 'POST' }); },
-            rebuildGraph() { this.confirmAction('Rebuild Graph', 'This will delete the entire current graph and rebuild it from all documents. This can take a while. Are you sure?', () => { this.showNotification("Starting graph rebuild task. Check Task Manager.", 'info'); fetch(`${API_URL}/projects/${this.state.currentProject}/rebuild-graph`, { method: 'POST' }); }); },
+            async buildGraph() { this.showNotification("Starting adaptive graph build task (auto: single-pass for small docs, rolling batches for large). Check Task Manager.", 'info'); await fetch(`${API_URL}/projects/${this.state.currentProject}/build-graph`, { method: 'POST' }); },
+            rebuildGraph() { this.confirmAction('Rebuild Graph', 'This will delete the entire current graph and rebuild it from all documents using the adaptive document-level extraction. This can take a while. Are you sure?', () => { this.showNotification("Starting adaptive graph rebuild task. Check Task Manager.", 'info'); fetch(`${API_URL}/projects/${this.state.currentProject}/rebuild-graph`, { method: 'POST' }); }); },
             async fetchOntology() { const res = await fetch(`${API_URL}/projects/${this.state.currentProject}/ontology`); this.state.ontology = await res.json(); const ontologyInput = document.getElementById('ontology-input'); if (typeof this.state.ontology === 'object' && Object.keys(this.state.ontology).length > 0) { ontologyInput.value = JSON.stringify(this.state.ontology, null, 2); } else if (typeof this.state.ontology === 'string') { ontologyInput.value = this.state.ontology; } else { ontologyInput.value = ''; } },
             
             async updateOntology() {
@@ -883,10 +883,20 @@
                     const res = await fetch(`${API_URL}/tasks`); const tasks = await res.json();
                     const listDiv = document.getElementById('task-list');
                     if(listDiv) {
+                        const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
                         listDiv.innerHTML = tasks.sort((a,b) => b.start_time - a.start_time).map(task => {
                             const bgColor = task.status === 'complete' ? 'bg-green-500' : (task.status === 'failed' ? 'bg-red-500' : 'bg-blue-500');
-                            const logs = task.logs.map(log => `<p class="text-xs truncate">${log}</p>`).join('');
-                            return `<div class="mb-2 p-3 rounded-md bg-white dark:bg-gray-700 shadow"><p class="font-semibold text-sm truncate" title="${task.name}">${task.name}</p><p class="text-xs capitalize">Status: <span class="font-bold">${task.status}</span></p><div class="w-full bg-gray-200 dark:bg-gray-600 rounded-full h-2.5 my-1"><div class="${bgColor} h-2.5 rounded-full" style="width: ${task.progress}%"></div></div><details class="text-gray-600 dark:text-gray-400"><summary class="cursor-pointer text-xs">${i18n.en.show_logs}</summary><div class="mt-1 p-1 bg-gray-100 dark:bg-gray-800 rounded max-h-32 overflow-y-auto">${logs}</div></details></div>`;
+                            const logs = task.logs.map(log => `<p class="text-xs truncate">${esc(log)}</p>`).join('');
+                            // Build a compact structured status line from the enriched details
+                            // forwarded by GraphStore's progress callback (phase, doc/batch, counts, elapsed).
+                            let detailBits = [];
+                            if (task.phase) detailBits.push(esc(task.phase).replace(/_/g, ' '));
+                            if (task.total_docs) detailBits.push(task.doc_index ? `doc ${task.doc_index}/${task.total_docs}` : `${task.total_docs} docs`);
+                            if (task.total_batches && task.batch_index) detailBits.push(`batch ${task.batch_index}/${task.total_batches}`);
+                            if (task.overall_nodes_created != null || task.overall_relationships_created != null) detailBits.push(`+${task.overall_nodes_created || 0} nodes/+${task.overall_relationships_created || 0} edges`);
+                            if (task.elapsed_seconds != null) detailBits.push(`${Number(task.elapsed_seconds).toFixed(1)}s`);
+                            const detailLine = detailBits.length ? `<p class="text-xs text-teal-600 dark:text-teal-300 truncate mt-0.5">${detailBits.join(' · ')}</p>` : '';
+                            return `<div class="mb-2 p-3 rounded-md bg-white dark:bg-gray-700 shadow"><p class="font-semibold text-sm truncate" title="${esc(task.name)}">${esc(task.name)}</p><p class="text-xs capitalize">Status: <span class="font-bold">${esc(task.status)}</span> <span class="float-right font-mono">${typeof task.progress === 'number' ? task.progress.toFixed(1) : task.progress}%</span></p>${detailLine}<div class="w-full bg-gray-200 dark:bg-gray-600 rounded-full h-2.5 my-1"><div class="${bgColor} h-2.5 rounded-full transition-all" style="width: ${task.progress}%"></div></div><details class="text-gray-600 dark:text-gray-400"><summary class="cursor-pointer text-xs">${i18n.en.show_logs}</summary><div class="mt-1 p-1 bg-gray-100 dark:bg-gray-800 rounded max-h-32 overflow-y-auto">${logs}</div></details></div>`;
                         }).join('');
                     }
 

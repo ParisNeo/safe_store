@@ -15,6 +15,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   * `store.get_document_subtree(doc_id_or_path, path_prefix)` — convenience wrapper returning every outline entry and the concatenated content under a breadcrumb prefix.
   * Private helper `store._iter_document_chunks(doc_id, *, decrypt=True, page_size=500)` consolidates the paginated-chunk read path used by all of the above.
 - feat(vectorization): add detailed ASCII info for vectorizer initialization
+- feat(graph): adaptive **document-level** graph extraction + enriched progress callbacks
+  * `build_graph_for_document` / `build_graph_for_all_documents` now default to `mode='auto'`: a document whose text fits within 60% of the LLM context budget (`CONTEXT_BUDGET_FRACTION`) is extracted in a single pass; larger documents are split into token-bounded batches processed sequentially, each batch receiving the ontology **plus the previously extracted triplets** as rolling reference context until the whole file is consumed (new prompt `graph_extraction_prompt_batch.md`).
+  * Extracted triplets are fused into the graph after each batch with entity resolution and relationship de-duplication; ambiguously-named but distinct entities are kept separate via LLM disambiguation (`_properties_conflict` + `_llm_entities_are_same`), e.g. *Apple the fruit* vs *Apple the company*.
+  * Context budget auto-detected from `lollms_client.get_ctx_size()`; overridable via `GraphStore(..., max_context_tokens=N)`.
+  * **Rich progress callbacks**: the `progress_callback` remains backward-compatible as `(fraction, message)` and additionally receives a machine-readable `details` dict (phase, doc_id/doc_name/doc_index/total_docs, batch_index/total_batches, batch_token_limit/tokens, running node/relationship counts, chunks_processed/total, elapsed_seconds, completed, stopped). UI (`ui/app.py`) and graph studio server (`app/SafeStoreGraph/server.py`) updated to surface the enriched details/task fields. New helper `_invoke_progress` dispatches by callback signature.
+  * Docs updated: `README.md`, `DOC.md`, `docs/graph_store.rst`.
+
+## [2026-12-21 01:05]
+
+- feat(graph): add adaptive document-level knowledge graph construction
 
 ## [2026-11-15 01:38]
 

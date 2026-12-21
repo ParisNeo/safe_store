@@ -5,6 +5,7 @@ import json
 import uuid
 import re
 import inspect
+import time
 from pathlib import Path
 from typing import (
     Optional, Callable, Dict, List, Any, Tuple, TYPE_CHECKING,
@@ -54,7 +55,12 @@ LLMCallable = Union[
     Callable[[str], str],
     Callable[..., str]
 ]
+# Legacy two-argument progress callback: (fraction, message).
 ProgressCallback = Callable[[float, str], None]
+# Richer progress callback that also receives a structured `details` dict.
+# Either `cb(fraction, message, details)` or `cb(fraction, message, details=details)`
+# is supported; the legacy two-argument form keeps working unchanged.
+ProgressDetailsCallback = Callable[..., None]
 
 
 def wrap_llm_callable(target: Optional[Union[LLMCallable, Any]]) -> Optional[Callable[..., str]]:
@@ -195,6 +201,7 @@ class GraphStore:
     GRAPH_FEATURES_ENABLED_KEY = "graph_features_enabled"
     DEFAULT_GRAPH_EXTRACTION_PROMPT_TEMPLATE = load_prompt("graph_extraction_prompt")
     DEFAULT_GRAPH_EXTRACTION_WITH_ONTOLOGY_PROMPT_TEMPLATE = load_prompt("graph_extraction_prompt_with_ontology")
+    DEFAULT_GRAPH_EXTRACTION_BATCH_PROMPT_TEMPLATE = load_prompt("graph_extraction_prompt_batch")
     DEFAULT_QUERY_PARSING_PROMPT_TEMPLATE = load_prompt("query_parsing_prompt")
     DEFAULT_ENTITY_FUSION_PROMPT_TEMPLATE = load_prompt("entity_fusion_prompt")
     DEFAULT_SPARQL_GENERATION_PROMPT_TEMPLATE = load_prompt("sparql_generation_prompt")
@@ -215,9 +222,14 @@ class GraphStore:
         graph_extraction_prompt_template: Optional[str] = None,
         query_parsing_prompt_template: Optional[str] = None,
         entity_fusion_prompt_template: Optional[str] = None,
+        max_context_tokens: Optional[int] = None,
     ):
         self.store = store
         self.ontology = ontology
+        # Optional explicit override for the LLM context window size (tokens).
+        # When None, the budget is auto-detected from the lollms_client if possible,
+        # otherwise falls back to a conservative default.
+        self.max_context_tokens = max_context_tokens
 
         # 1. Resolve custom LLM generator callable (prioritizing explicit parameter, then store inheritance)
         candidate_generator = llm_generator or llm_executor_callback
@@ -240,6 +252,7 @@ class GraphStore:
             self._llm_generator = lambda prompt, **kwargs: '{"nodes": [], "relationships": []}'
 
         self.graph_extraction_prompt_template = graph_extraction_prompt_template or self.DEFAULT_GRAPH_EXTRACTION_PROMPT_TEMPLATE
+        self.graph_extraction_batch_prompt_template = self.DEFAULT_GRAPH_EXTRACTION_BATCH_PROMPT_TEMPLATE
         self.query_parsing_prompt_template = query_parsing_prompt_template or self.DEFAULT_QUERY_PARSING_PROMPT_TEMPLATE
         self.entity_fusion_prompt_template = entity_fusion_prompt_template or self.DEFAULT_ENTITY_FUSION_PROMPT_TEMPLATE
         self.sparql_generation_prompt_template = self.DEFAULT_SPARQL_GENERATION_PROMPT_TEMPLATE
@@ -640,24 +653,318 @@ class GraphStore:
         clean = re.sub(r'!\[([^\]]*)\]\(data:image\/[^;]+;base64,[A-Za-z0-9+/=\s]+\)', r'[Image: \1]', clean)
         return clean
 
-    def _extract_and_insert_graph(
+    # -------------------------------------------------------------------------
+    # Document-level adaptive extraction helpers (context budgeting & rolling)
+    # -------------------------------------------------------------------------
+
+    DEFAULT_MAX_CONTEXT_TOKENS = 8192
+    # Fraction of the model's context window we allow ourselves to consume by
+    # the *input* of a single extraction call (leaves room for the response and
+    # the prompt scaffolding). Documents whose text fits under this fraction are
+    # ingested in one pass; larger ones are batch-processed with rolling context.
+    CONTEXT_BUDGET_FRACTION = 0.6
+
+    def _invoke_progress(
+        self,
+        callback: Optional[Callable[..., None]],
+        fraction: float,
+        message: str,
+        details: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Invoke a progress callback, remaining backward-compatible with
+        legacy `(fraction, message)` callbacks while enriching the ones
+        that accept a third `details` argument.
+
+        The structured `details` dict carries machine-readable status such as
+        `phase`, `doc_name`, `doc_index`, `total_docs`, `batch_index`,
+        `total_batches`, `running_nodes`, `running_relationships`, and
+        `elapsed_seconds`, so caller apps (web UIs, servers) can render rich
+        progress instead of parsing the message string.
+        """
+        if callback is None:
+            return
+        try:
+            sig = inspect.signature(callback)
+            params = sig.parameters
+            accepts_details = (
+                "details" in params
+                or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+                or len(params) >= 3
+            )
+        except (TypeError, ValueError):
+            accepts_details = False
+
+        try:
+            if accepts_details:
+                try:
+                    callback(float(fraction), message, details or {})
+                except TypeError:
+                    # Callback got a `details` kwarg only.
+                    callback(float(fraction), message, details=details or {})
+            else:
+                callback(float(fraction), message)
+        except Exception:
+            # Never let a faulty progress callback crash the build.
+            pass
+
+    def _resolve_context_token_budget(self) -> int:
+        """Return the effective token budget for a single LLM extraction call.
+
+        Priority: explicit `max_context_tokens` override -> lollms_client.get_ctx_size()
+        -> fallback to DEFAULT_MAX_CONTEXT_TOKENS.
+        """
+        explicit = getattr(self, "max_context_tokens", None)
+        if explicit and explicit > 0:
+            return int(explicit)
+
+        client = getattr(self, "lollms_client", None)
+        if client is not None:
+            try:
+                getter = getattr(client, "get_ctx_size", None)
+                if callable(getter):
+                    ctx = getter()
+                    if ctx and int(ctx) > 0:
+                        return int(ctx)
+            except Exception:
+                pass
+            # Some lollms_client-like objects expose the value as an attribute.
+            for attr in ("ctx_size", "context_size", "n_ctx"):
+                try:
+                    val = getattr(client, attr, None)
+                    if val and int(val) > 0:
+                        return int(val)
+                except Exception:
+                    continue
+        return self.DEFAULT_MAX_CONTEXT_TOKENS
+
+    def _count_tokens(self, text: str) -> int:
+        """Best-effort token counter using the store's chunkizer tokenizer.
+
+        Falls back to a cheap ~4-chars-per-token heuristic when no tokenizer is
+        available. Never raises.
+        """
+        if not text:
+            return 0
+        tokenizer = None
+        try:
+            tokenizer = getattr(self.store, "tokenizer_for_chunking", None)
+            if tokenizer is None and hasattr(self.store, "_ensure_chunking_tokenizer"):
+                tokenizer = self.store._ensure_chunking_tokenizer()
+        except Exception:
+            tokenizer = None
+        if tokenizer is not None:
+            try:
+                return len(tokenizer.encode(text))
+            except Exception:
+                pass
+        # Heuristic: ~4 characters per token is a safe average for natural text.
+        return max(1, len(text) // 4)
+
+    def _split_text_to_token_limit(self, text: str, token_limit: int) -> List[str]:
+        """Split `text` into consecutive slices each at most ~`token_limit` tokens.
+
+        The splitter prefers natural boundaries (paragraph -> sentence -> hard
+        slice) and never loses content: joining the slices reproduces the text's
+        semantic coverage without dropping characters. `token_limit` is clamped to
+        a sane minimum so we never emit 1-token slices.
+        """
+        if not text:
+            return []
+        limit = max(256, int(token_limit))
+        if self._count_tokens(text) <= limit:
+            return [text]
+
+        # First split on paragraph boundaries. Group paragraphs until the limit
+        # is reached; any single paragraph larger than `limit` is then split
+        # further on sentence boundaries, then on hard character slicing.
+        paragraphs = re.split(r'\n\s*\n', text)
+        batches: List[str] = []
+        current: List[str] = []
+        current_len = 0
+
+        def _flush():
+            nonlocal current, current_len
+            if current:
+                batches.append("\n\n".join(current))
+                current = []
+                current_len = 0
+
+        for para in paragraphs:
+            if not para:
+                continue
+            p_tokens = self._count_tokens(para)
+            if p_tokens > limit:
+                _flush()
+                batches.extend(self._split_text_hard(para, limit))
+                continue
+            if current_len + p_tokens > limit and current:
+                _flush()
+            current.append(para)
+            current_len += p_tokens
+        _flush()
+        return batches if batches else [text]
+
+    def _split_text_hard(self, text: str, token_limit: int) -> List[str]:
+        """Split an oversized chunk on sentence boundaries, then on character count."""
+        sentences = re.split(r'(?<=[.!?])\s+', text)
+        batches: List[str] = []
+        current = ""
+        for sent in sentences:
+            candidate = (current + " " + sent).strip() if current else sent
+            if self._count_tokens(candidate) <= token_limit:
+                current = candidate
+            else:
+                if current:
+                    batches.append(current)
+                if self._count_tokens(sent) <= token_limit:
+                    current = sent
+                else:
+                    # A single "sentence" is itself too large: hard-slice by
+                    # character budget (approx 4 chars/token, with safety margin).
+                    char_budget = max(200, token_limit * 3)
+                    for i in range(0, len(sent), char_budget):
+                        piece = sent[i:i + char_budget]
+                        if self._count_tokens(piece) > token_limit and len(piece) > 200:
+                            # Recursive safeguard with a smaller budget.
+                            batches.extend(self._split_text_hard(piece, max(64, token_limit // 2)))
+                        else:
+                            batches.append(piece)
+                    current = ""
+        if current:
+            batches.append(current)
+        return batches
+
+    def _format_prior_triplets_for_prompt(self, prior_triplets: Dict[str, Any]) -> str:
+        """Render the rolling context (triplets already extracted in this document)
+        into a compact, LLM-readable summary suitable for inclusion in the next
+        batch's extraction prompt."""
+        if not prior_triplets:
+            return "(none — this is the first batch)"
+        nodes = prior_triplets.get("nodes") or []
+        rels = prior_triplets.get("relationships") or []
+        if not nodes and not rels:
+            return "(none — this is the first batch)"
+
+        lines: List[str] = []
+        # Only include the identifying info + a couple of key props per node so
+        # the context stays small; the LLM only needs to recognise already-known
+        # entities and avoid re-creating them with different identifiers.
+        if nodes:
+            lines.append("Known nodes (label | identifying_value | distinguishing_properties):")
+            for n in nodes[:400]:
+                label = n.get("label", "?")
+                props = n.get("properties") or {}
+                id_val = props.get("identifying_value", "")
+                other = {k: v for k, v in props.items()
+                         if k != "identifying_value" and not isinstance(v, (list, dict))}
+                # Truncate prop values for compactness.
+                snippet_parts = []
+                for k, v in list(other.items())[:4]:
+                    s = str(v)
+                    if len(s) > 60:
+                        s = s[:57] + "..."
+                    snippet_parts.append(f"{k}={s}")
+                snippet = "; ".join(snippet_parts)
+                lines.append(f"  - {label} | {id_val} | {snippet}".rstrip(" |"))
+        if rels:
+            lines.append("Known relationships (source -> type -> target):")
+            for r in rels[:600]:
+                lines.append(
+                    f"  - ({r.get('source_node_label','?')}: {r.get('source_node_identifying_value','')}) "
+                    f"--[{r.get('type','?')}]--> "
+                    f"({r.get('target_node_label','?')}: {r.get('target_node_identifying_value','')})"
+                )
+        return "\n".join(lines)
+
+    def _get_batch_extraction_prompt(
+        self,
+        chunk_text: str,
+        prior_triplets: Dict[str, Any],
+        guidance: Optional[str] = None,
+    ) -> str:
+        """Build the extraction prompt for one batch when a rolling context is in
+        play (document was split because it exceeded the context budget)."""
+        user_guidance = guidance if guidance and guidance.strip() else "Extract all relevant properties you can identify."
+        ontology_schema = self._format_ontology_for_prompt()
+        ontology_prefix = "" if not ontology_schema else "\nOntology:\n" + ontology_schema
+        guidance_text = ontology_prefix + "\nGuidance:\n" + user_guidance
+
+        template = getattr(
+            self,
+            "graph_extraction_batch_prompt_template",
+            None
+        ) or self.DEFAULT_GRAPH_EXTRACTION_BATCH_PROMPT_TEMPLATE
+
+        prior_summary = self._format_prior_triplets_for_prompt(prior_triplets)
+        try:
+            return template.format(
+                chunk_text=chunk_text,
+                user_guidance=guidance_text,
+                prior_triplets=prior_summary,
+            )
+        except KeyError:
+            return (
+                template
+                .replace("{chunk_text}", chunk_text)
+                .replace("{user_guidance}", guidance_text)
+                .replace("{prior_triplets}", prior_summary)
+            )
+
+    def _call_extraction_llm(self, prompt: str, source_label: str) -> Optional[Dict[str, Any]]:
+        """Invoke the configured LLM for a single extraction prompt and return the
+        parsed JSON dict, or None on failure."""
+        system_prompt = (
+            "You are an expert knowledge graph extraction engine. "
+            "Extract all entities (nodes), their attributes, and directed relationships (triplets) "
+            "from the document content, strictly conforming to the requested JSON format."
+        )
+        try:
+            raw_response = self.llm_generator(
+                prompt=prompt,
+                system_prompt=system_prompt,
+                json_mode=True
+            )
+        except Exception as e:
+            ASCIIColors.warning(f"LLM extraction call failed for {source_label}: {e}")
+            return None
+        if not raw_response:
+            ASCIIColors.warning(f"LLM extraction returned empty response for {source_label}.")
+            return None
+        try:
+            return robust_json_parser(raw_response)
+        except Exception as e:
+            ASCIIColors.warning(
+                f"Failed to parse LLM extraction response for {source_label}: {e}\n"
+                f"Raw Response preview: {str(raw_response)[:200]}"
+            )
+            return None
+
+    def _normalize_triplets(self, parsed: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        """Normalize a parsed extraction into a canonical `{nodes, relationships}` dict."""
+        if not isinstance(parsed, dict):
+            return {"nodes": [], "relationships": []}
+        nodes = [n for n in parsed.get("nodes", [])
+                 if isinstance(n, dict) and "label" in n and isinstance(n.get("properties"), dict)]
+        rels = [r for r in parsed.get("relationships", []) if isinstance(r, dict)]
+        return {"nodes": nodes, "relationships": rels}
+
+    def _extract_triplets(
         self,
         text: str,
-        chunk_ids: List[int],
         guidance: Optional[str] = None,
-        source_label: str = "text"
-    ) -> Tuple[int, int]:
-        """
-        Extracts graph elements from text and links all extracted nodes to the
-        provided chunk IDs for evidence provenance.
-        """
-        parsed = None
+        source_label: str = "text",
+        prior_triplets: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Pure customer-facing extraction: returns normalized `{nodes, relationships}`
+        without touching the database. Supports both the single-shot path (when
+        `prior_triplets` is None) and the rolling-batch path (when a rolling state
+        dict is provided)."""
         sanitized_text = self._sanitize_chunk_for_llm(text)
         if not sanitized_text.strip():
-            return 0, 0
+            return {"nodes": [], "relationships": []}
 
-        # Priority 1: LOLLMS Structured Content Generation (if client object is attached)
-        if self.lollms_client is not None and hasattr(self.lollms_client, "generate_structured_content"):
+        # Priority 1: LOLLMS structured content generation when no rolling state is needed.
+        if prior_triplets is None and self.lollms_client is not None and hasattr(self.lollms_client, "generate_structured_content"):
             try:
                 schema = self.get_structured_extraction_schema()
                 ontology_context = self._format_ontology_for_prompt()
@@ -671,50 +978,51 @@ class GraphStore:
                 user_prompt = "Create a complete, rich knowledge graph representation of the text as structured triplets."
                 if guidance:
                     user_prompt += f" Guidance: {guidance}"
-
                 structured = self.lollms_client.generate_structured_content(
                     system_prompt=system_prompt,
                     prompt=user_prompt,
                     schema=schema
                 )
-
                 if isinstance(structured, dict):
-                    parsed = structured
-                elif isinstance(structured, str):
-                    parsed = robust_json_parser(structured)
+                    return self._normalize_triplets(structured)
+                if isinstance(structured, str):
+                    return self._normalize_triplets(robust_json_parser(structured))
             except Exception as e:
                 ASCIIColors.warning(f"Structured content generation fallback for {source_label}: {e}")
-                parsed = None
 
-        # Priority 2: Generic LLM Callable Generator
-        if parsed is None and self.llm_generator:
-            system_prompt = (
-                "You are an expert knowledge graph extraction engine. "
-                "Extract all entities (nodes), their attributes, and directed relationships (triplets) "
-                "from the document content, strictly conforming to the requested JSON format."
-            )
+        # Priority 2: generic LLM callable path.
+        if prior_triplets is not None:
+            prompt = self._get_batch_extraction_prompt(sanitized_text, prior_triplets, guidance)
+        else:
             prompt = self._get_graph_extraction_prompt(sanitized_text, guidance)
-            raw_response = self.llm_generator(
-                prompt=prompt,
-                system_prompt=system_prompt,
-                json_mode=True
-            )
-            if not raw_response:
-                ASCIIColors.warning(f"LLM extraction returned empty response for {source_label}.")
-                return 0, 0
+        return self._normalize_triplets(self._call_extraction_llm(prompt, source_label))
 
-            try:
-                parsed = robust_json_parser(raw_response)
-            except Exception as e:
-                ASCIIColors.warning(f"Failed to parse LLM extraction response for {source_label}: {e}\nRaw Response preview: {str(raw_response)[:200]}")
-                return 0, 0
+    def _fuse_triplets_into_graph(
+        self,
+        triplets: Dict[str, Any],
+        chunk_ids: List[int],
+        source_label: str = "text",
+    ) -> Tuple[int, int, int]:
+        """Fuse a normalized triplet set into the graph.
 
-        nodes_data = parsed.get("nodes", []) if isinstance(parsed, dict) else []
-        rels_data = parsed.get("relationships", []) if isinstance(parsed, dict) else []
+        Performs node-level entity resolution via `_fuse_or_create_node`, links
+        every node to the source chunks for provenance, and creates relationships
+        while deduplicating identical (source, type, target) edges.
 
+        Returns (nodes_created, rels_created, nodes_linked).
+        """
+        nodes_data = triplets.get("nodes", []) if isinstance(triplets, dict) else []
+        rels_data = triplets.get("relationships", []) if isinstance(triplets, dict) else []
+
+        # Map within-batch identifiers to canonical graph node ids. Note we key
+        # by the RAW identifying value the LLM emitted in THIS batch, so that
+        # relationships referencing that batch-local id resolve to the correct
+        # graph node — even after entity fusion may have merged it into an
+        # existing graph node (potentially disambiguated from a same-named one).
         node_map: Dict[Tuple[str, str], int] = {}
         nodes_created = 0
         rels_created = 0
+        nodes_linked = 0
 
         for n in nodes_data:
             if not isinstance(n, dict) or "label" not in n or "properties" not in n:
@@ -729,6 +1037,7 @@ class GraphStore:
 
             for cid in chunk_ids:
                 db.link_node_to_chunk(self.conn, node_id, cid)
+                nodes_linked += 1
 
             id_key, id_val = self._get_node_identifying_parts(props)
             if id_val:
@@ -737,8 +1046,6 @@ class GraphStore:
             nodes_created += 1
 
         for r in rels_data:
-            if not isinstance(r, dict):
-                continue
             src_label = str(r.get("source_node_label", ""))
             src_val = str(r.get("source_node_identifying_value", ""))
             tgt_label = str(r.get("target_node_label", ""))
@@ -754,13 +1061,96 @@ class GraphStore:
                 tgt_id = db.get_graph_node_by_signature(self.conn, f"{tgt_label}:{tgt_val.strip().lower()}")
 
             if src_id and tgt_id and rel_type:
+                if self._relationship_exists(src_id, tgt_id, rel_type):
+                    # Skip duplicate edges to keep the graph clean across batches.
+                    continue
                 props = r.get("properties", {})
                 props_json = json.dumps(props if isinstance(props, dict) else {})
                 db.add_graph_relationship(self.conn, src_id, tgt_id, rel_type, props_json)
                 rels_created += 1
 
         if nodes_created > 0 or rels_created > 0:
-            ASCIIColors.info(f"{source_label}: Extracted {nodes_created} node(s) and {rels_created} relationship(s).")
+            ASCIIColors.info(
+                f"{source_label}: Extracted {nodes_created} node(s) and {rels_created} relationship(s)."
+            )
+        return nodes_created, rels_created, nodes_linked
+
+    def _relationship_exists(self, source_id: int, target_id: int, rel_type: str) -> bool:
+        """Return True if an identical (source, type, target) edge already exists."""
+        try:
+            cursor = self.conn.execute(
+                "SELECT 1 FROM graph_relationships WHERE source_node_id = ? "
+                "AND target_node_id = ? AND relationship_type = ? LIMIT 1",
+                (source_id, target_id, rel_type)
+            )
+            return cursor.fetchone() is not None
+        except sqlite3.Error:
+            return False
+
+    def _merge_triplets(self, accumulator: Dict[str, Any], new_triplets: Dict[str, Any]) -> None:
+        """Merge newly extracted triplets into the running accumulator in place.
+
+        We keep a de-duplicated SEQUENCE-LEVEL record of what was extracted so
+        the rolling-context prompt can show the LLM everything already known
+        about this document. Duplicates are folded by (label, identifying_value)
+        for nodes and (source, type, target) for relationships.
+        """
+        acc_nodes = accumulator.setdefault("nodes", [])
+        acc_rels = accumulator.setdefault("relationships", [])
+
+        # Index existing accumulator nodes by (label, id_val.lower()).
+        def _node_key(node: Dict[str, Any]) -> Tuple[str, str]:
+            props = node.get("properties") or {}
+            id_val = str(props.get("identifying_value", "")).strip().lower()
+            return (str(node.get("label", "")).lower(), id_val)
+
+        existing_node_idx: Dict[Tuple[str, str], int] = {
+            _node_key(n): i for i, n in enumerate(acc_nodes)
+        }
+        for n in new_triplets.get("nodes", []):
+            key = _node_key(n)
+            if key in existing_node_idx:
+                # Merge non-destructive properties into existing accumulator entry.
+                base = acc_nodes[existing_node_idx[key]]
+                base_props = base.setdefault("properties", {})
+                for k, v in (n.get("properties") or {}).items():
+                    if k not in base_props or not base_props[k]:
+                        base_props[k] = v
+            else:
+                existing_node_idx[key] = len(acc_nodes)
+                acc_nodes.append(n)
+
+        def _rel_key(rel: Dict[str, Any]) -> Tuple[str, str, str, str, str]:
+            return (
+                str(rel.get("source_node_label", "")).lower(),
+                str(rel.get("source_node_identifying_value", "")).strip().lower(),
+                str(rel.get("type", "")).lower(),
+                str(rel.get("target_node_label", "")).lower(),
+                str(rel.get("target_node_identifying_value", "")).strip().lower(),
+            )
+
+        existing_rel_keys: Set[Tuple[str, str, str, str, str]] = {_rel_key(r) for r in acc_rels}
+        for r in new_triplets.get("relationships", []):
+            key = _rel_key(r)
+            if key not in existing_rel_keys:
+                existing_rel_keys.add(key)
+                acc_rels.append(r)
+
+    def _extract_and_insert_graph(
+        self,
+        text: str,
+        chunk_ids: List[int],
+        guidance: Optional[str] = None,
+        source_label: str = "text"
+    ) -> Tuple[int, int]:
+        """
+        Extracts graph elements from a single text slice (whole doc or one batch)
+        and links all extracted nodes to the provided chunk IDs for provenance.
+        """
+        triplets = self._extract_triplets(text, guidance=guidance, source_label=source_label)
+        nodes_created, rels_created, _ = self._fuse_triplets_into_graph(
+            triplets, chunk_ids, source_label=source_label
+        )
         return nodes_created, rels_created
 
     def _extract_and_insert_graph_for_chunk(self, chunk_id: int, chunk_text: str, guidance: Optional[str] = None) -> Tuple[int, int]:
@@ -776,7 +1166,7 @@ class GraphStore:
         self,
         doc_id: int,
         guidance: Optional[str] = None,
-        mode: Literal['document', 'batch_chunks', 'chunk'] = 'document',
+        mode: Literal['auto', 'document', 'batch_chunks', 'chunk'] = 'auto',
         chunks_per_batch: int = 5,
         progress_callback: Optional[ProgressCallback] = None,
         stop_event: Optional[threading.Event] = None,
@@ -784,6 +1174,18 @@ class GraphStore:
     ) -> Dict[str, Any]:
         """
         Builds graph nodes and relationships for a specific document with pause/resume support.
+
+        Modes:
+          - 'auto' (default): decides between single-pass and rolling-batch
+            ingestion automatically based on the document size relative to the
+            model's usable context window. If the document text fits in 60% of
+            the context budget it is processed in one go; otherwise it is split
+            into token-bounded batches processed sequentially, with the ontology
+            PLUS the previously extracted triplets passed as rolling reference
+            until the whole document is consumed.
+          - 'document': force a single pass over the whole document.
+          - 'batch_chunks': chunk-count-driven fixed batches (legacy behavior).
+          - 'chunk': one chunk per LLM call (legacy behavior).
         """
         if stop_event and stop_event.is_set():
             return {"nodes_created": 0, "relationships_created": 0, "chunks_processed": 0, "stopped": True}
@@ -825,9 +1227,44 @@ class GraphStore:
 
             total_nodes = 0
             total_rels = 0
-            processed_chunk_ids = []
+            processed_chunk_ids: List[int] = []
+            build_started_at = time.time()
 
-            if mode == 'document':
+            # A helper that fires an enriched progress event for this document.
+            # `phase_details` gets merged into the standard payload so callers
+            # can distinguish single-pass / rolling-batch / legacy chunk modes.
+            def _emit_doc_progress(fraction: float, message: str, **extra: Any) -> None:
+                details: Dict[str, Any] = {
+                    "doc_id": doc_id,
+                    "doc_name": doc_name,
+                    "phase": extra.pop("phase", effective_mode),
+                    "nodes_created": total_nodes,
+                    "relationships_created": total_rels,
+                    "chunks_processed": len(processed_chunk_ids),
+                    "chunks_total": len(chunk_records),
+                    "elapsed_seconds": round(time.time() - build_started_at, 3),
+                }
+                details.update(extra)
+                self._invoke_progress(progress_callback, fraction, message, details)
+
+            def _resolve_effective_mode() -> str:
+                if mode != 'auto':
+                    return mode
+                budget = self._resolve_context_token_budget()
+                usable = max(512, int(budget * self.CONTEXT_BUDGET_FRACTION))
+                # Full-document text (prefer reconstructed doc; fall back to chunk join).
+                try:
+                    full_text = self.store.reconstruct_document_text(doc_id)
+                except Exception:
+                    full_text = None
+                if not full_text:
+                    full_text = "\n\n".join(c[1] for c in chunk_records)
+                tokens = self._count_tokens(full_text)
+                return 'document' if tokens <= usable else 'rolling_batches'
+
+            effective_mode = _resolve_effective_mode()
+
+            if effective_mode == 'document':
                 if stop_event and stop_event.is_set():
                     return {"nodes_created": 0, "relationships_created": 0, "chunks_processed": 0, "stopped": True}
 
@@ -835,10 +1272,15 @@ class GraphStore:
                 if not full_text:
                     full_text = "\n\n".join(c[1] for c in chunk_records)
 
+                doc_tokens = self._count_tokens(full_text)
                 status = f"Extracting graph for full document '{doc_name}' ({len(chunk_records)} chunks in 1 pass)..."
                 ASCIIColors.info(status)
-                if progress_callback:
-                    progress_callback(0.5, status)
+                _emit_doc_progress(
+                    0.5, status,
+                    phase="document_single_pass",
+                    doc_tokens=doc_tokens,
+                    total_batches=1, batch_index=1,
+                )
 
                 cids = [c[0] for c in chunk_records]
                 n_cnt, r_cnt = self._extract_and_insert_graph(
@@ -852,8 +1294,111 @@ class GraphStore:
                 processed_chunk_ids.extend(cids)
                 db.mark_chunks_graph_processed(self.conn, cids)
                 self.conn.commit()
+                _emit_doc_progress(
+                    1.0, f"Finished full document '{doc_name}' (+{n_cnt} nodes, +{r_cnt} relationships).",
+                    phase="document_single_pass", doc_tokens=doc_tokens,
+                    total_batches=1, batch_index=1, completed=True,
+                )
 
-            elif mode == 'batch_chunks':
+            elif effective_mode == 'rolling_batches':
+                if stop_event and stop_event.is_set():
+                    return {"nodes_created": 0, "relationships_created": 0, "chunks_processed": 0, "stopped": True}
+
+                # Reconstruct the full document text, then split it into
+                # token-bounded batches. This is text-level (not chunk-level)
+                # splitting so a long paragraph spanning multiple chunks stays
+                # coherent within one batch.
+                try:
+                    full_text = self.store.reconstruct_document_text(doc_id)
+                except Exception:
+                    full_text = None
+                if not full_text:
+                    full_text = "\n\n".join(c[1] for c in chunk_records)
+
+                budget = self._resolve_context_token_budget()
+                # Reserve some headroom for the prompt scaffolding + prior-triplet
+                # summary, so the *text* slice takes ~50% of the budget.
+                batch_token_limit = max(512, int(budget * 0.5))
+                batches = self._split_text_to_token_limit(full_text, batch_token_limit)
+                if not batches:
+                    batches = [full_text]
+
+                # All chunks of this document are eligible evidence for every
+                # batch's triplets (provenance is approximate at document level).
+                doc_cids = [c[0] for c in chunk_records]
+                accumulator: Dict[str, Any] = {"nodes": [], "relationships": []}
+                total_batches = len(batches)
+
+                ASCIIColors.info(
+                    f"Document '{doc_name}' exceeds the context budget; processing in "
+                    f"{total_batches} rolling batch(es) (<= {batch_token_limit} tokens/batch)."
+                )
+                _emit_doc_progress(
+                    0.0,
+                    f"Splitting '{doc_name}' into {total_batches} rolling batch(es) "
+                    f"(<= {batch_token_limit} tokens/batch).",
+                    phase="rolling_batch", total_batches=total_batches,
+                    batch_index=0, batch_token_limit=batch_token_limit,
+                )
+
+                for b_idx, batch_text in enumerate(batches, 1):
+                    if stop_event and stop_event.is_set():
+                        return {
+                            "nodes_created": total_nodes,
+                            "relationships_created": total_rels,
+                            "chunks_processed": len(processed_chunk_ids),
+                            "stopped": True,
+                        }
+
+                    status = f"Extracting rolling batch {b_idx}/{total_batches} of '{doc_name}'..."
+                    ASCIIColors.info(status)
+                    _emit_doc_progress(
+                        (b_idx - 1) / total_batches, status,
+                        phase="rolling_batch", total_batches=total_batches,
+                        batch_index=b_idx, batch_token_limit=batch_token_limit,
+                        batch_tokens=self._count_tokens(batch_text),
+                        prior_nodes_known=len(accumulator.get("nodes", [])),
+                        prior_relationships_known=len(accumulator.get("relationships", [])),
+                    )
+
+                    # 1. Extract triplets for this batch, using the rolling
+                    #    accumulator as reference context.
+                    batch_triplets = self._extract_triplets(
+                        text=batch_text,
+                        guidance=guidance,
+                        source_label=f"Batch {b_idx}/{total_batches} of '{doc_name}'",
+                        prior_triplets=accumulator if b_idx > 1 else None,
+                    )
+
+                    # 2. Fuse the batch's triplets into the graph (with entity
+                    #    resolution / LLM disambiguation on ambiguous matches).
+                    n_cnt, r_cnt, _ = self._fuse_triplets_into_graph(
+                        batch_triplets,
+                        chunk_ids=doc_cids,
+                        source_label=f"Batch {b_idx}/{total_batches} of '{doc_name}'",
+                    )
+                    total_nodes += n_cnt
+                    total_rels += r_cnt
+
+                    # 3. Fold new triplets into the accumulator for the next batch.
+                    self._merge_triplets(accumulator, batch_triplets)
+                    self.conn.commit()
+                    _emit_doc_progress(
+                        b_idx / total_batches,
+                        f"Completed batch {b_idx}/{total_batches} of '{doc_name}' "
+                        f"(+{n_cnt} nodes, +{r_cnt} relationships).",
+                        phase="rolling_batch", total_batches=total_batches,
+                        batch_index=b_idx, batch_token_limit=batch_token_limit,
+                        batch_nodes=n_cnt, batch_relationships=r_cnt,
+                        batch_completed=True,
+                        batch_completed_index=b_idx,
+                    )
+
+                processed_chunk_ids.extend(doc_cids)
+                db.mark_chunks_graph_processed(self.conn, doc_cids)
+                self.conn.commit()
+
+            elif effective_mode == 'batch_chunks':
                 step = max(1, chunks_per_batch)
                 total_batches = (len(chunk_records) + step - 1) // step
                 for b_idx in range(0, len(chunk_records), step):
@@ -866,8 +1411,11 @@ class GraphStore:
 
                     cur_batch_num = (b_idx // step) + 1
                     status = f"Extracting batch {cur_batch_num}/{total_batches} for '{doc_name}'..."
-                    if progress_callback:
-                        progress_callback(cur_batch_num / total_batches, status)
+                    _emit_doc_progress(
+                        cur_batch_num / total_batches, status,
+                        phase="batch_chunks", total_batches=total_batches,
+                        batch_index=cur_batch_num, chunks_per_batch=step,
+                    )
 
                     n_cnt, r_cnt = self._extract_and_insert_graph(
                         text=slice_text,
@@ -880,6 +1428,14 @@ class GraphStore:
                     processed_chunk_ids.extend(slice_cids)
                     db.mark_chunks_graph_processed(self.conn, slice_cids)
                     self.conn.commit()
+                    _emit_doc_progress(
+                        cur_batch_num / total_batches,
+                        f"Completed batch {cur_batch_num}/{total_batches} of '{doc_name}' "
+                        f"(+{n_cnt} nodes, +{r_cnt} relationships).",
+                        phase="batch_chunks", total_batches=total_batches,
+                        batch_index=cur_batch_num, chunks_per_batch=step,
+                        batch_nodes=n_cnt, batch_relationships=r_cnt,
+                    )
 
             else:  # 'chunk' mode
                 for idx, (cid, txt, seq) in enumerate(chunk_records):
@@ -887,8 +1443,11 @@ class GraphStore:
                         break
 
                     status = f"Extracting chunk {idx+1}/{len(chunk_records)} of '{doc_name}'..."
-                    if progress_callback:
-                        progress_callback((idx + 1) / len(chunk_records), status)
+                    _emit_doc_progress(
+                        (idx + 1) / len(chunk_records), status,
+                        phase="chunk", total_batches=len(chunk_records),
+                        batch_index=idx + 1, chunk_id=cid,
+                    )
 
                     n_cnt, r_cnt = self._extract_and_insert_graph(
                         text=txt,
@@ -901,6 +1460,14 @@ class GraphStore:
                     processed_chunk_ids.append(cid)
                     db.mark_chunks_graph_processed(self.conn, [cid])
                     self.conn.commit()
+                    _emit_doc_progress(
+                        (idx + 1) / len(chunk_records),
+                        f"Completed chunk {idx+1}/{len(chunk_records)} of '{doc_name}' "
+                        f"(+{n_cnt} nodes, +{r_cnt} relationships).",
+                        phase="chunk", total_batches=len(chunk_records),
+                        batch_index=idx + 1, chunk_id=cid,
+                        batch_nodes=n_cnt, batch_relationships=r_cnt,
+                    )
 
             return {
                 "nodes_created": total_nodes,
@@ -913,7 +1480,7 @@ class GraphStore:
         self,
         guidance: Optional[str] = None,
         progress_callback: Optional[ProgressCallback] = None,
-        mode: Literal['document', 'batch_chunks', 'chunk'] = 'document',
+        mode: Literal['auto', 'document', 'batch_chunks', 'chunk'] = 'auto',
         chunks_per_batch: int = 5,
         stop_event: Optional[threading.Event] = None,
         resume: bool = True
@@ -921,6 +1488,12 @@ class GraphStore:
         """
         Builds knowledge graph across documents in the store with real-time cancellation
         and resume support.
+
+        The default `mode='auto'` processes each document adaptively: a document
+        whose text fits within 60% of the model context window is extracted in a
+        single pass, while larger documents are split and extracted in rolling
+        batches (ontology + previously extracted triplets as reference), then
+        fused into the graph with entity deduplication.
         """
         with self.store._instance_lock, self.store._optional_file_lock_context("build_graph_for_all_documents"):
             if not resume:
@@ -937,8 +1510,16 @@ class GraphStore:
                 if resume and total_docs > 0:
                     status_done = "All documents are already indexed into the knowledge graph."
                     ASCIIColors.info(status_done)
-                    if progress_callback:
-                        progress_callback(1.0, status_done)
+                    self._invoke_progress(
+                        progress_callback, 1.0, status_done,
+                        {
+                            "phase": "all_completed",
+                            "total_docs": total_docs,
+                            "pending_docs": 0,
+                            "completed": True,
+                            "all_completed": True,
+                        },
+                    )
                     return {"nodes_created": 0, "relationships_created": 0, "chunks_processed": 0, "all_completed": True}
                 else:
                     cursor = self.conn.execute("SELECT DISTINCT doc_id FROM chunks ORDER BY doc_id ASC")
@@ -958,6 +1539,8 @@ class GraphStore:
             total_chunks_processed = 0
             was_stopped = False
 
+            all_started_at = time.time()
+
             for d_idx, doc_id in enumerate(pending_doc_ids, 1):
                 if stop_event and stop_event.is_set():
                     was_stopped = True
@@ -967,10 +1550,23 @@ class GraphStore:
                 doc_name = Path(doc_row[1].decode('utf-8')).name if doc_row else f"Doc #{doc_id}"
                 current_doc_num = already_processed_count + d_idx
 
-                def _sub_progress(fraction, message):
+                def _sub_progress(fraction, message, details=None):
                     overall_progress = max(0.0, min(1.0, ((current_doc_num - 1) + fraction) / max(1, total_docs)))
-                    if progress_callback:
-                        progress_callback(overall_progress, f"[{current_doc_num}/{total_docs}] {message}")
+                    merged_details: Dict[str, Any] = {
+                        "doc_index": current_doc_num,
+                        "total_docs": total_docs,
+                        "pending_docs": pending_count,
+                        "overall_nodes_created": total_nodes,
+                        "overall_relationships_created": total_rels,
+                        "overall_chunks_processed": total_chunks_processed,
+                        "elapsed_seconds": round(time.time() - all_started_at, 3),
+                    }
+                    if isinstance(details, dict):
+                        merged_details.update(details)
+                    self._invoke_progress(
+                        progress_callback, overall_progress,
+                        f"[{current_doc_num}/{total_docs}] {message}", merged_details
+                    )
 
                 stats = self.build_graph_for_document(
                     doc_id=doc_id,
@@ -994,15 +1590,59 @@ class GraphStore:
                 overall_doc_progress = max(0.0, min(1.0, current_doc_num / max(1, total_docs)))
                 status_msg = f"[{current_doc_num}/{total_docs}] '{doc_name}': +{stats['nodes_created']} nodes, +{stats['relationships_created']} edges"
                 ASCIIColors.info(status_msg)
-                if progress_callback:
-                    progress_callback(overall_doc_progress, status_msg)
+                self._invoke_progress(
+                    progress_callback, overall_doc_progress, status_msg,
+                    {
+                        "phase": "document_completed",
+                        "doc_id": doc_id,
+                        "doc_name": doc_name,
+                        "doc_index": current_doc_num,
+                        "total_docs": total_docs,
+                        "pending_docs": pending_count,
+                        "document_nodes_created": stats["nodes_created"],
+                        "document_relationships_created": stats["relationships_created"],
+                        "document_chunks_processed": stats["chunks_processed"],
+                        "overall_nodes_created": total_nodes,
+                        "overall_relationships_created": total_rels,
+                        "overall_chunks_processed": total_chunks_processed,
+                        "elapsed_seconds": round(time.time() - all_started_at, 3),
+                        "completed": True,
+                    },
+                )
 
             self.conn.commit()
 
+            final_elapsed = round(time.time() - all_started_at, 3)
             if was_stopped:
                 ASCIIColors.warning(f"Graph build paused: {total_nodes} nodes, {total_rels} relationships saved to disk. Ready to resume.")
+                self._invoke_progress(
+                    progress_callback, 1.0,
+                    f"Graph build paused ({total_nodes} nodes, {total_rels} relationships saved; resumable).",
+                    {
+                        "phase": "paused",
+                        "total_docs": total_docs,
+                        "overall_nodes_created": total_nodes,
+                        "overall_relationships_created": total_rels,
+                        "overall_chunks_processed": total_chunks_processed,
+                        "elapsed_seconds": final_elapsed,
+                        "stopped": True,
+                    },
+                )
             else:
                 ASCIIColors.success(f"Graph build finished: {total_nodes} nodes, {total_rels} relationships across {total_chunks_processed} chunks permanently saved.")
+                self._invoke_progress(
+                    progress_callback, 1.0,
+                    f"Graph build finished: {total_nodes} nodes, {total_rels} relationships across {total_chunks_processed} chunks.",
+                    {
+                        "phase": "finished",
+                        "total_docs": total_docs,
+                        "overall_nodes_created": total_nodes,
+                        "overall_relationships_created": total_rels,
+                        "overall_chunks_processed": total_chunks_processed,
+                        "elapsed_seconds": final_elapsed,
+                        "completed": True,
+                    },
+                )
 
             return {
                 "nodes_created": total_nodes,
@@ -1015,9 +1655,33 @@ class GraphStore:
         id_key, id_value = self._get_node_identifying_parts(properties)
         if id_key and id_value:
             sig = f"{label}:{id_key}:{id_value.strip().lower()}"
-            if node_id := db.get_graph_node_by_signature(self.conn, sig):
-                db.update_graph_node_properties_db(self.conn, node_id, properties, merge_strategy="overwrite_all")
-                return node_id
+            existing_node_id = db.get_graph_node_by_signature(self.conn, sig)
+            if existing_node_id is not None:
+                # The signature fast-path is only SAFE when the new node's
+                # properties do not conflict with the existing node's. Two
+                # same-label entities sharing an identifying value can still be
+                # DIFFERENT real-world things (e.g. "Apple" the fruit vs "Apple"
+                # the company, or "Paris" the city vs the person) — we must not
+                # silently collapse them. If the properties are compatible, we
+                # merge directly; if they conflict, we ask the LLM.
+                existing_details = db.get_node_details_db(self.conn, existing_node_id)
+                existing_props = (existing_details or {}).get("properties") or {}
+                if not self._properties_conflict(existing_props, properties):
+                    db.update_graph_node_properties_db(self.conn, existing_node_id, properties, merge_strategy="overwrite_all")
+                    return existing_node_id
+                if self._llm_entities_are_same(existing_props, properties, label):
+                    # LLM confirms it IS the same entity: merge + remember alias.
+                    other_identifiers = list(existing_props.get("other_identifiers", []))
+                    if id_value and id_value not in other_identifiers:
+                        other_identifiers.append(id_value)
+                    merged_props = {**existing_props, **properties}
+                    merged_props["other_identifiers"] = sorted(set(other_identifiers))
+                    db.update_graph_node_properties_db(self.conn, existing_node_id, merged_props, merge_strategy="overwrite_all")
+                    return existing_node_id
+                # LLM says they are DIFFERENT entities despite the shared surface
+                # name: fall through and create a distinct node with an
+                # unambiguous association (append a distinguishing suffix to the
+                # identifying value so it does not collide with the existing one).
 
         temp_text_to_embed = f"An entity of type {label} with properties {json.dumps(properties)}."
         query_vector = self.embedder.vectorize([temp_text_to_embed])[0]
@@ -1027,32 +1691,79 @@ class GraphStore:
             candidate_details = db.get_node_details_db(self.conn, candidate_id)
             if not candidate_details or candidate_details['label'] != label: continue
             try:
-                prompt = self._get_entity_fusion_prompt(candidate_details['properties'], properties, label)
-                system_prompt = "You are an entity resolution expert. Compare two entities and determine if they are identical."
-                raw_response = self.llm_generator(prompt=prompt, system_prompt=system_prompt, json_mode=True)
-                decision = robust_json_parser(raw_response)
-                if decision.get("is_same") is True:
-                    existing_props = candidate_details['properties']
-                    other_identifiers = existing_props.get("other_identifiers", [])
-                    new_id_key, new_id_value = self._get_node_identifying_parts(properties)
-
-                    if new_id_value and new_id_value not in other_identifiers:
-                        other_identifiers.append(new_id_value)
-
-                    merged_props = {**existing_props, **properties}
-                    merged_props["other_identifiers"] = sorted(list(set(other_identifiers)))
-
-                    db.update_graph_node_properties_db(self.conn, candidate_id, merged_props, merge_strategy="overwrite_all")
-                    return candidate_id
+                existing_props = candidate_details['properties']
+                if not self._llm_entities_are_same(existing_props, properties, label):
+                    continue
+                other_identifiers = list(existing_props.get("other_identifiers", []))
+                new_id_key, new_id_value = self._get_node_identifying_parts(properties)
+                if new_id_value and new_id_value not in other_identifiers:
+                    other_identifiers.append(new_id_value)
+                merged_props = {**existing_props, **properties}
+                merged_props["other_identifiers"] = sorted(set(other_identifiers))
+                db.update_graph_node_properties_db(self.conn, candidate_id, merged_props, merge_strategy="overwrite_all")
+                return candidate_id
             except Exception:
-                pass
+                continue
 
         if "other_identifiers" not in properties:
             properties["other_identifiers"] = []
 
         sig = f"{label}:{id_key}:{id_value.strip().lower()}" if id_key and id_value else f"unidentified:{label}:{uuid.uuid4()}"
+        # If the signature already collides with an unrelated node (LLM said the
+        # two are different, or the fast-path fell through), we must produce a
+        # distinct unique signature so we can create a NEW node.
+        if id_key and id_value and db.get_graph_node_by_signature(self.conn, sig):
+            sig = f"{sig}:disambiguated:{uuid.uuid4()}"
         new_node_id = db.add_or_update_graph_node(self.conn, label, properties, sig)
         return new_node_id
+
+    def _properties_conflict(self, prop_a: Dict[str, Any], prop_b: Dict[str, Any]) -> bool:
+        """Heuristic: do two property dicts clearly describe *different* entities?
+
+        Flags a conflict only when there is a non-trivial disagreement on a
+        descriptive property shared by both — e.g. `type: Fruit` vs `type: Company`.
+        Matching identifying_value alone never constitutes a conflict (that's the
+        whole point of the fast path). Lists and dicts are skipped.
+        """
+        if not isinstance(prop_a, dict) or not isinstance(prop_b, dict):
+            return False
+        ignore_keys = {"identifying_value", "other_identifiers"}
+        shared_keys = (set(prop_a) & set(prop_b)) - ignore_keys
+        if not shared_keys:
+            return False
+        # If the ontology label itself distinguishes entities, most conflicts
+        # will already be avoided. We still guard against a same-label collision
+        # where a strong discriminator differs.
+        for key in shared_keys:
+            a, b = prop_a.get(key), prop_b.get(key)
+            if isinstance(a, (list, dict)) or isinstance(b, (list, dict)):
+                continue
+            if a is None or b is None:
+                continue
+            a_norm = str(a).strip().lower()
+            b_norm = str(b).strip().lower()
+            if not a_norm or not b_norm or a_norm == b_norm:
+                continue
+            # A single shared field that disagrees meaningfully is treated as a
+            # conflict warranting an LLM check — but only for fields that look
+            # like discriminators (short categorical values, not long prose).
+            if len(a_norm) <= 40 and len(b_norm) <= 40:
+                return True
+        return False
+
+    def _llm_entities_are_same(self, props_a: Dict[str, Any], props_b: Dict[str, Any], label: str) -> bool:
+        """Ask the LLM whether two same-label entities denote the same real-world
+        thing. Returns False on any failure (conservative — never merges on error)."""
+        try:
+            prompt = self._get_entity_fusion_prompt(props_a, props_b, label)
+            system_prompt = "You are an entity resolution expert. Compare two entities and determine if they are identical."
+            raw_response = self.llm_generator(prompt=prompt, system_prompt=system_prompt, json_mode=True)
+            if not raw_response:
+                return False
+            decision = robust_json_parser(raw_response)
+            return bool(isinstance(decision, dict) and decision.get("is_same") is True)
+        except Exception:
+            return False
 
     def _get_node_identifying_parts(self, properties: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
         if not isinstance(properties, dict): return None, None
@@ -1276,6 +1987,97 @@ class GraphStore:
     def get_all_nodes_for_visualization(self, limit: int = 100) -> List[Dict[str, Any]]:
         """Alias for get_all_nodes to support graph visualization pipelines."""
         return self.get_all_nodes(limit=limit)
+
+    def get_all_relationships_for_visualization(self, limit: int = 100) -> List[Dict[str, Any]]:
+        """Alias for get_all_relationships to support graph visualization pipelines."""
+        return self.get_all_relationships(limit=limit)
+
+    def clear_graph(self) -> None:
+        """Removes ALL graph nodes, relationships and chunk-provenance links.
+
+        Also marks every chunk as not-yet-graph-processed so a subsequent
+        ``build_graph_for_all_documents()`` rebuilds the graph from scratch.
+        Used by the "Rebuild Graph" action in the graph studio UI.
+        """
+        with self.store._instance_lock, self.store._optional_file_lock_context("clear_graph"):
+            try:
+                self.conn.execute("DELETE FROM graph_relationships")
+                self.conn.execute("DELETE FROM node_chunk_links")
+                self.conn.execute("DELETE FROM graph_nodes")
+                self.conn.execute("UPDATE chunks SET graph_processed_at = NULL")
+                self.conn.commit()
+                ASCIIColors.info("Graph cleared (all nodes, relationships and chunk links removed).")
+            except sqlite3.Error as e:
+                self.conn.rollback()
+                raise GraphDBError(f"Failed to clear graph: {e}") from e
+
+    def remove_graph_elements_for_document(self, doc_id: int) -> None:
+        """Removes the graph contribution of a single document.
+
+        Deletes the document's chunk->node provenance links, then prunes any
+        graph nodes that are no longer linked to ANY chunk (and the
+        relationships touching those orphaned nodes). Nodes still referenced by
+        other documents survive, so shared-store graphs stay correct.
+        """
+        with self.store._instance_lock, self.store._optional_file_lock_context(
+            f"remove_graph_elements_for_document: {doc_id}"
+        ):
+            try:
+                chunk_rows = self.conn.execute(
+                    "SELECT chunk_id FROM chunks WHERE doc_id = ?", (doc_id,)
+                ).fetchall()
+                chunk_ids = [r[0] for r in chunk_rows]
+                if not chunk_ids:
+                    return
+
+                placeholders = ",".join("?" for _ in chunk_ids)
+                # Candidate nodes that were linked to this document's chunks.
+                cand_rows = self.conn.execute(
+                    f"SELECT DISTINCT node_id FROM node_chunk_links WHERE chunk_id IN ({placeholders})",
+                    chunk_ids,
+                ).fetchall()
+                candidate_node_ids = [r[0] for r in cand_rows]
+
+                # 1. Remove this document's provenance links.
+                self.conn.execute(
+                    f"DELETE FROM node_chunk_links WHERE chunk_id IN ({placeholders})",
+                    chunk_ids,
+                )
+
+                # 2. Prune candidate nodes that are now orphaned (no remaining links).
+                orphaned_node_ids: List[int] = []
+                for nid in candidate_node_ids:
+                    still_linked = self.conn.execute(
+                        "SELECT 1 FROM node_chunk_links WHERE node_id = ? LIMIT 1", (nid,)
+                    ).fetchone()
+                    if still_linked is None:
+                        orphaned_node_ids.append(nid)
+
+                if orphaned_node_ids:
+                    n_ph = ",".join("?" for _ in orphaned_node_ids)
+                    # 3. Delete relationships touching orphaned nodes, then the nodes.
+                    self.conn.execute(
+                        f"DELETE FROM graph_relationships WHERE source_node_id IN ({n_ph}) OR target_node_id IN ({n_ph})",
+                        orphaned_node_ids + orphaned_node_ids,
+                    )
+                    self.conn.execute(
+                        f"DELETE FROM graph_nodes WHERE node_id IN ({n_ph})",
+                        orphaned_node_ids,
+                    )
+
+                # 4. Ensure the document's chunks are eligible for graph rebuild.
+                self.conn.execute(
+                    f"UPDATE chunks SET graph_processed_at = NULL WHERE chunk_id IN ({placeholders})",
+                    chunk_ids,
+                )
+                self.conn.commit()
+                ASCIIColors.info(
+                    f"Removed graph elements for document {doc_id}: "
+                    f"{len(orphaned_node_ids)} orphaned node(s) pruned."
+                )
+            except sqlite3.Error as e:
+                self.conn.rollback()
+                raise GraphDBError(f"Failed to remove graph elements for document {doc_id}: {e}") from e
 
     def get_abox_graph(self, limit: int = 1000) -> Dict[str, Any]:
         """
