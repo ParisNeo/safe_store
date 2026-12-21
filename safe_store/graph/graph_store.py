@@ -1024,16 +1024,51 @@ class GraphStore:
         rels_created = 0
         nodes_linked = 0
 
+        # --- Filter valid nodes and pre-compute ONE batched embedding for all of
+        #     them. This replaces the previous per-node `embedder.vectorize([...])`
+        #     call (which produced one model-server request per node and caused
+        #     the "1 text chunks ... Inferred 1 embeddings" request flood). ---
+        valid_nodes: List[Tuple[str, Dict[str, Any]]] = []
         for n in nodes_data:
             if not isinstance(n, dict) or "label" not in n or "properties" not in n:
                 continue
-            label = str(n["label"])
             props = n["properties"]
             if not isinstance(props, dict):
                 continue
+            valid_nodes.append((str(n["label"]), props))
 
-            node_id = self._fuse_or_create_node(label, props)
-            self._vectorize_and_store_node_update(node_id, label, props)
+        # Embed each node exactly once (using the same text shape the fusion
+        # search uses) in a few batched requests instead of N single requests.
+        _BATCH_SEARCH_EMBED_SIZE = 32
+        try:
+            search_texts = [
+                f"An entity of type {lbl} with properties {json.dumps(props)}."
+                for lbl, props in valid_nodes
+            ]
+            node_search_vectors = self._vectorize_texts_batched(
+                search_texts, batch_size=_BATCH_SEARCH_EMBED_SIZE
+            )
+        except Exception as e:
+            ASCIIColors.warning(
+                f"Batched node embedding failed for {source_label}, falling back to per-node embedding: {e}"
+            )
+            node_search_vectors = [None] * len(valid_nodes)
+
+        for idx, (label, props) in enumerate(valid_nodes):
+            precomputed_vec = node_search_vectors[idx] if idx < len(node_search_vectors) else None
+
+            node_id = self._fuse_or_create_node(label, props, query_vector=precomputed_vec)
+
+            # Store the node's search vector (reuse the precomputed one → no new
+            # model-server call). Falls back to a per-node embed only when the
+            # batched call failed.
+            if precomputed_vec is not None:
+                try:
+                    db.update_node_vector(self.conn, node_id, precomputed_vec)
+                except Exception as e:
+                    ASCIIColors.warning(f"Could not store vector for node {node_id}: {e}")
+            else:
+                self._vectorize_and_store_node_update(node_id, label, props)
 
             for cid in chunk_ids:
                 db.link_node_to_chunk(self.conn, node_id, cid)
@@ -1651,7 +1686,12 @@ class GraphStore:
                 "stopped": was_stopped
             }
         
-    def _fuse_or_create_node(self, label: str, properties: Dict[str, Any]) -> int:
+    def _fuse_or_create_node(
+        self,
+        label: str,
+        properties: Dict[str, Any],
+        query_vector: Optional[Any] = None,
+    ) -> int:
         id_key, id_value = self._get_node_identifying_parts(properties)
         if id_key and id_value:
             sig = f"{label}:{id_key}:{id_value.strip().lower()}"
@@ -1683,8 +1723,11 @@ class GraphStore:
                 # unambiguous association (append a distinguishing suffix to the
                 # identifying value so it does not collide with the existing one).
 
-        temp_text_to_embed = f"An entity of type {label} with properties {json.dumps(properties)}."
-        query_vector = self.embedder.vectorize([temp_text_to_embed])[0]
+        # Reuse a precomputed embedding when available (batched graph-building
+        # path) so we don't issue one model-server vectorization per node.
+        if query_vector is None:
+            temp_text_to_embed = f"An entity of type {label} with properties {json.dumps(properties)}."
+            query_vector = self.embedder.vectorize([temp_text_to_embed])[0]
         candidate_ids = db.search_graph_nodes_by_vector(self.conn, query_vector, top_k=3)
 
         for candidate_id in candidate_ids:
@@ -1777,10 +1820,40 @@ class GraphStore:
                 return key, str(value)
         return None, None
 
+    def _build_node_embed_text(self, label: str, properties: Dict[str, Any]) -> str:
+        """Builds the canonical text used to embed a graph node (label + properties)."""
+        prop_strings = [
+            f"{key} is {value}"
+            for key, value in properties.items()
+            if isinstance(value, (str, int, float))
+        ]
+        if prop_strings:
+            return f"An entity of type {label} where {' and '.join(prop_strings)}."
+        return f"An entity of type {label}."
+
+    def _vectorize_texts_batched(self, texts: List[str], batch_size: int = 32) -> List[Any]:
+        """Embed a list of texts using the shared vectorizer in bounded batches.
+
+        This collapses what used to be one model-server round-trip *per node* into
+        a handful of batched requests, drastically cutting the number of
+        ``Enqueued vectorization request`` calls emitted during graph building.
+        Returns a list of per-text vectors aligned 1:1 with ``texts``.
+        """
+        if not texts:
+            return []
+        vectors: List[Any] = []
+        step = max(1, int(batch_size))
+        for i in range(0, len(texts), step):
+            chunk = texts[i:i + step]
+            batch_vecs = self.embedder.vectorize(chunk)
+            # `vectorize` returns a numpy array (n, dim) or list-of-vectors.
+            for v in batch_vecs:
+                vectors.append(v)
+        return vectors
+
     def _vectorize_and_store_node_update(self, node_id: int, label: str, properties: Dict[str, Any]):
         try:
-            prop_strings = [f"{key} is {value}" for key, value in properties.items() if isinstance(value, (str, int, float))]
-            text_to_embed = f"An entity of type {label} where {' and '.join(prop_strings)}." if prop_strings else f"An entity of type {label}."
+            text_to_embed = self._build_node_embed_text(label, properties)
             vector = self.embedder.vectorize([text_to_embed])[0]
             db.update_node_vector(self.conn, node_id, vector)
         except Exception as e:
