@@ -259,6 +259,11 @@ class GraphStore:
         self._sparql_engine: Optional[SparqlEngine] = None
         self._cognitive_memory: Optional[CognitiveMemoryStore] = None
         self._tbox_manager: Optional[TBoxManager] = None
+        # Per-build cache of node-embedding text -> vector. In rolling-batch
+        # graph building the LLM frequently re-emits the same entities across
+        # batches; this cache prevents re-embedding identical node texts and
+        # collapses the remaining redundant model-server requests.
+        self._node_embed_cache: Dict[str, Any] = {}
 
         ASCIIColors.info(f"Initializing GraphStore with shared SafeStore for database: {self.store.db_path}")
         self._initialize_graph_features()
@@ -1226,6 +1231,9 @@ class GraphStore:
             return {"nodes_created": 0, "relationships_created": 0, "chunks_processed": 0, "stopped": True}
 
         with self.store._instance_lock, self.store._optional_file_lock_context(f"build_graph_for_document: {doc_id}"):
+            # Fresh embedding cache for this document build so node embeddings are
+            # reused across batches but never leak stale vectors across builds.
+            self._node_embed_cache.clear()
             if resume:
                 cursor = self.conn.execute(
                     "SELECT chunk_id, chunk_text, is_encrypted, chunk_seq FROM chunks WHERE doc_id = ? AND graph_processed_at IS NULL ORDER BY chunk_seq ASC",
@@ -1837,19 +1845,39 @@ class GraphStore:
         This collapses what used to be one model-server round-trip *per node* into
         a handful of batched requests, drastically cutting the number of
         ``Enqueued vectorization request`` calls emitted during graph building.
+
+        Uses ``self._node_embed_cache`` so a node text that was already embedded
+        (common across rolling batches, where the LLM re-emits the same entities)
+        is served from cache instead of hitting the model server again. Only cache
+        misses are batched and sent through the embedder.
+
         Returns a list of per-text vectors aligned 1:1 with ``texts``.
         """
         if not texts:
             return []
-        vectors: List[Any] = []
-        step = max(1, int(batch_size))
-        for i in range(0, len(texts), step):
-            chunk = texts[i:i + step]
-            batch_vecs = self.embedder.vectorize(chunk)
-            # `vectorize` returns a numpy array (n, dim) or list-of-vectors.
-            for v in batch_vecs:
-                vectors.append(v)
-        return vectors
+        cache = self._node_embed_cache
+        # Resolve cached vectors first; collect the misses.
+        results: List[Any] = [None] * len(texts)
+        miss_indices: List[int] = []
+        miss_texts: List[str] = []
+        for idx, text in enumerate(texts):
+            cached = cache.get(text)
+            if cached is not None:
+                results[idx] = cached
+            else:
+                miss_indices.append(idx)
+                miss_texts.append(text)
+
+        if miss_texts:
+            step = max(1, int(batch_size))
+            for i in range(0, len(miss_texts), step):
+                chunk = miss_texts[i:i + step]
+                batch_vecs = self.embedder.vectorize(chunk)
+                for j, v in enumerate(batch_vecs):
+                    target_idx = miss_indices[i + j]
+                    results[target_idx] = v
+                    cache[miss_texts[i + j]] = v
+        return results
 
     def _vectorize_and_store_node_update(self, node_id: int, label: str, properties: Dict[str, Any]):
         try:

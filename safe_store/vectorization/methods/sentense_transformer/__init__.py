@@ -430,17 +430,30 @@ class STVectorizer(BaseVectorizer):
                             pass
                         auth_token = None
                     else:
-                        # Check if running server is already answering pings
+                        # Port is bound. The daemon may be a freshly-started one
+                        # that has written its token file and bound the socket but
+                        # is STILL LOADING THE MODEL (20-30s+ cold) — during that
+                        # window it cannot answer a ping yet. We MUST NOT delete
+                        # the token file and spawn a second daemon (that race
+                        # leaves two processes fighting over the port and ends in
+                        # a "Timeout waiting for shared model server to bind").
+                        # Instead poll for this existing daemon to become ready;
+                        # only if the port becomes FREE (daemon died) do we fall
+                        # through to spawning a fresh one.
                         client_probe = ModelServerClient(self.host, self.port, auth_token)
                         if client_probe.ping(timeout=1.5):
                             ASCIIColors.info(f"Connected to active shared model server on port {self.port}.")
                             probe_client = client_probe
                         else:
-                            auth_token = None
-                            try:
-                                os.remove(self._token_file)
-                            except OSError:
-                                pass
+                            probe_client = self._wait_for_existing_daemon(auth_token)
+                            if probe_client is None:
+                                # Daemon really went away (port freed): discard the
+                                # stale token and let the spawn path below run.
+                                auth_token = None
+                                try:
+                                    os.remove(self._token_file)
+                                except OSError:
+                                    pass
                 _log_st_timing("token read + existing-daemon probe", _t)
 
                 if not auth_token:
@@ -656,6 +669,39 @@ class STVectorizer(BaseVectorizer):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             s.settimeout(0.2)
             return s.connect_ex((self.host, self.port)) == 0
+
+    def _wait_for_existing_daemon(self, auth_token: str):
+        """Wait for an ALREADY-BOUND daemon to finish loading the model and
+        start answering pings — without spawning a second daemon.
+
+        A freshly started daemon writes its token file and binds its port
+        BEFORE loading the model, which can take 20-30s+ on a cold start.
+        During that window pings fail even though the daemon is healthy and on
+        its way up.
+
+        Returns a ready ``ModelServerClient`` if the daemon becomes responsive
+        before the startup timeout, or ``None`` if the port becomes free (the
+        daemon died) so the caller can safely spawn a fresh one.
+        """
+        from safe_store.vectorization.model_server.client import ModelServerClient
+
+        start_time = time.time()
+        # Allow the full startup budget for the prefork/loading daemon to come up.
+        while time.time() - start_time < self.SERVER_STARTUP_TIMEOUT:
+            if not self._is_port_in_use():
+                # The daemon released the port — it is gone/dead, do not wait more.
+                return None
+            try:
+                temp_client = ModelServerClient(self.host, self.port, auth_token)
+                if temp_client.ping(timeout=2.0):
+                    print("[STVectorizer] Reusing already-running shared model server (now ready).", flush=True)
+                    return temp_client
+            except Exception:
+                pass
+            time.sleep(self.SERVER_PING_INTERVAL)
+        # Timed out waiting on an existing daemon; treat as unavailable so the
+        # caller's spawn path can try (or surface a clear error).
+        return None
 
     def _wait_for_server_ready(self, auth_token: str):
         """Poll until the daemon answers a ping, then return the ready client.

@@ -22,6 +22,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   * **Rich progress callbacks**: the `progress_callback` remains backward-compatible as `(fraction, message)` and additionally receives a machine-readable `details` dict (phase, doc_id/doc_name/doc_index/total_docs, batch_index/total_batches, batch_token_limit/tokens, running node/relationship counts, chunks_processed/total, elapsed_seconds, completed, stopped). UI (`ui/app.py`) and graph studio server (`app/SafeStoreGraph/server.py`) updated to surface the enriched details/task fields. New helper `_invoke_progress` dispatches by callback signature.
   * Docs updated: `README.md`, `DOC.md`, `docs/graph_store.rst`.
 
+## [2026-12-22 00:16]
+
+- chore: update graph store and sentence transformer module
+
 ## [2026-12-21 01:53]
 
 - fix(chunking): refine chunk generation logic and update docs
